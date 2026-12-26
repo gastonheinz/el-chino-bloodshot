@@ -1,5 +1,10 @@
 bloodshot_work/
 el_chino_out/
+*_out/
 target/
+__pycache__/
+*.pyc
 *.wav
+*.glb
+*.log
 .DS_Store

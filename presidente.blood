@@ -1,0 +1,968 @@
+/// Cadena Nacional — 20-second procedural 3D broadcast scene in Bloodshot.
+/// Salón Blanco (Casa Rosada, Buenos Aires): formal presidential address to camera,
+/// Argentine national flags with Sol de Mayo, walnut & brass presidential lectern,
+/// articulated speaking figure with presidential sash, lip/jaw & oratorical hand animation,
+/// 3-point studio cinematography, and 48 kHz stereo ceremonial ambience.
+///
+/// Scale: 1.0 scene unit = 1.0 metre. Y-up, right-handed. Speaker faces +Z toward camera.
+/// Try `--set clay=1` for instant textureless greybox/clay lookdev!
+namespace bloodshot.presidente
+
+priv const DURATION_MS: u64 = 20000
+priv const FPS: u32 = 24u32
+
+// ── Math & Color Helpers ─────────────────────────────────────────────────────
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn p3(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+priv fn srgb(r: u8, g: u8, b: u8) -> bloodshot.V3 { bloodshot.V3.srgb(r, g, b) }
+
+priv fn rgba_srgb(r: u8, g: u8, b: u8) -> bloodshot.Rgba2D {
+    let c = srgb(r, g, b)
+    bloodshot.Rgba2D { r: c.x, g: c.y, b: c.z, a: 1.0f32 }
+}
+
+priv fn rgba_lin(r: f32, g: f32, b: f32) -> bloodshot.Rgba2D {
+    bloodshot.Rgba2D { r, g, b, a: 1.0f32 }
+}
+
+priv fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ui.clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn deg(d: f32) -> f32 { d * std.f32.PI / 180.0f32 }
+
+priv fn xf_box(pos: bloodshot.V3, sc: bloodshot.V3) -> bloodshot.Transform3D {
+    bloodshot.Transform3D.at(pos).scaled(sc.x, sc.y, sc.z)
+}
+
+// ── Procedural Textures (Argentine Flag, Presidential Crest, Interior HDR) ───
+
+/// Argentine National Flag: Celeste (#74ACDF) / White / Celeste with golden Sol de Mayo.
+priv fn make_argentine_flag_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 512u32
+    let h = 320u32
+    let c = bloodshot.Color2D.zeros(w, h)
+    let celeste = rgba_srgb(116u8, 172u8, 223u8)
+    let white = rgba_srgb(246u8, 246u8, 244u8)
+    let gold = rgba_srgb(244u8, 180u8, 18u8)
+    let gold_dark = rgba_srgb(168u8, 108u8, 12u8)
+
+    let cx = w.to_f32() * 0.5f32
+    let cy = h.to_f32() * 0.5f32
+    let band_h = h.to_f32() / 3.0f32
+
+    for y in 0u32..h {
+        let yf = y.to_f32()
+        // Subtle woven fabric vertical sheen
+        let is_mid = yf >= band_h && yf < band_h * 2.0f32
+        for x in 0u32..w {
+            let xf = x.to_f32()
+            let base = if is_mid { white } else { celeste }
+            let dx = xf - cx
+            let dy = yf - cy
+            let r = std.f32.sqrt(dx * dx + dy * dy)
+            let ang = std.f32.atan2(dy, dx)
+
+            let col = base
+            // Sol de Mayo rays (16 rays, alternating straight/wavy appearance)
+            if r >= 17.0f32 && r <= 44.0f32 {
+                let wave = 0.08f32 * std.f32.sin(r * 0.42f32)
+                let spoke = std.f32.cos((ang + wave) * 16.0f32)
+                let tip_lim = 43.0f32 - 5.0f32 * (0.5f32 + 0.5f32 * std.f32.cos(ang * 8.0f32))
+                if spoke > 0.62f32 && r < tip_lim {
+                    col = if spoke > 0.76f32 { gold } else { gold_dark }
+                }
+            }
+            // Sun inner disk + subtle border ring
+            if r < 18.5f32 {
+                col = if r > 16.2f32 { gold_dark } else { gold }
+            }
+            // Subtle stylized facial accents on Sol de Mayo
+            if r < 14.0f32 {
+                let ex = std.f32.abs(dx) - 5.0f32
+                let ey = dy + 2.5f32
+                if ex * ex + ey * ey < 3.5f32 { col = gold_dark }
+                let my = dy - 5.0f32
+                if std.f32.abs(dx) < 4.5f32 && std.f32.abs(my) < 1.2f32 { col = gold_dark }
+            }
+            c.set(x, y, col)
+        }
+    }
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+/// Presidential Lectern Emblem Plaque (Escudo Nacional Argentino on dark walnut/navy medallion).
+priv fn make_crest_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 384u32
+    let h = 384u32
+    let c = bloodshot.Color2D.fill(w, h, rgba_srgb(16u8, 24u8, 42u8))
+    let gold = rgba_srgb(232u8, 186u8, 66u8)
+    let gold_hi = rgba_srgb(252u8, 220u8, 118u8)
+    let celeste = rgba_srgb(108u8, 170u8, 224u8)
+    let white = rgba_srgb(242u8, 242u8, 238u8)
+    let red_cap = rgba_srgb(196u8, 34u8, 38u8)
+    let laurel = rgba_srgb(184u8, 152u8, 56u8)
+
+    let cx = w.to_f32() * 0.5f32
+    let cy = h.to_f32() * 0.54f32
+
+    for y in 0u32..h {
+        let yf = y.to_f32()
+        for x in 0u32..w {
+            let xf = x.to_f32()
+            let dx = xf - cx
+            let dy = yf - cy
+            // Outer plaque gold border
+            if x < 10u32 || x >= w - 10u32 || y < 10u32 || y >= h - 10u32 {
+                c.set(x, y, gold)
+                continue
+            }
+            if x < 18u32 || x >= w - 18u32 || y < 18u32 || y >= h - 18u32 {
+                c.set(x, y, rgba_srgb(24u8, 34u8, 56u8))
+                continue
+            }
+            // Rising Sol de Mayo at top of oval crest
+            let sdx = xf - cx
+            let sdy = yf - (cy - 98.0f32)
+            let sr = std.f32.sqrt(sdx * sdx + sdy * sdy)
+            if sr < 46.0f32 && sdy < 16.0f32 {
+                let sang = std.f32.atan2(sdy, sdx)
+                if sr < 22.0f32 {
+                    c.set(x, y, gold_hi)
+                } else if std.f32.cos(sang * 18.0f32) > 0.55f32 {
+                    c.set(x, y, gold)
+                }
+            }
+            // Oval Escudo (upper half celeste, lower half white)
+            let ox = dx / 68.0f32
+            let oy = dy / 86.0f32
+            let orad = ox * ox + oy * oy
+            if orad <= 1.0f32 {
+                if orad > 0.86f32 {
+                    c.set(x, y, gold_hi)
+                } else if dy < 0.0f32 {
+                    c.set(x, y, celeste)
+                } else {
+                    c.set(x, y, white)
+                }
+                // Central pike + Phrygian cap silhouette
+                if std.f32.abs(dx) < 3.5f32 && dy > -40.0f32 && dy < 44.0f32 {
+                    c.set(x, y, gold)
+                }
+                let cdx = dx / 18.0f32
+                let cdy = (dy + 34.0f32) / 14.0f32
+                if cdx * cdx + cdy * cdy < 1.0f32 {
+                    c.set(x, y, red_cap)
+                }
+            } else {
+                // Golden laurel wreath flanking the oval
+                let lx = dx / 96.0f32
+                let ly = dy / 112.0f32
+                let lrad = std.f32.sqrt(lx * lx + ly * ly)
+                let lang = std.f32.atan2(dy, dx)
+                if lrad > 0.88f32 && lrad < 1.08f32 && dy > -78.0f32 {
+                    let leaf = std.f32.sin(lang * 26.0f32)
+                    if leaf > 0.05f32 {
+                        c.set(x, y, laurel)
+                    }
+                }
+                // Ribbon bow at bottom of wreath
+                if dy > 98.0f32 && dy < 118.0f32 && std.f32.abs(dx) < 42.0f32 {
+                    c.set(x, y, if std.f32.abs(dy - 108.0f32) < 4.5f32 { white } else { celeste })
+                }
+            }
+        }
+    }
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+/// Warm neoclassical Salón Blanco interior environment HDR.
+priv fn make_salon_hdr(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 256u32
+    let h = 128u32
+    let c = bloodshot.Color2D.zeros(w, h)
+    for y in 0u32..h {
+        let vf = y.to_f32() / h.to_f32()
+        let elev = (0.5f32 - vf) * 2.0f32
+        for x in 0u32..w {
+            let uf = x.to_f32() / w.to_f32()
+            let az = uf * std.f32.TAU
+            let warm_pool = 0.72f32 + 0.28f32 * std.f32.cos(az - 0.8f32)
+            if elev >= 0.0f32 {
+                let ceil_glow = 0.08f32 + 0.16f32 * std.f32.exp(-elev * 2.2f32) * warm_pool
+                c.set(x, y, rgba_lin(ceil_glow * 1.15f32, ceil_glow * 0.96f32, ceil_glow * 0.74f32))
+            } else {
+                let fl = 0.045f32 * (1.0f32 + 0.3f32 * elev)
+                c.set(x, y, rgba_lin(fl * 1.1f32, fl * 0.88f32, fl * 0.65f32))
+            }
+        }
+    }
+    c.upload_env_hdr(mut g)?
+}
+
+// ── Sculpted 3D Geometry Builders (Compact & Clean for Instant GLB + Fast RT) ─
+
+/// Sculpted upper head + brow + nose + ears + neck (lower jaw is articulated separately!).
+priv fn build_head_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        // Neck
+        .Capsule { a: v(0.0, -0.025, -0.008), b: v(0.0, 0.085, -0.004), radius: 0.056 }
+        // Cranium
+        .Sphere { center: v(0.0, 0.178, -0.012), radius: 0.095 }
+        .SmoothUnion { k: 0.032 }
+        // Upper face / cheekbones
+        .Capsule { a: v(0.0, 0.125, 0.018), b: v(0.0, 0.180, 0.012), radius: 0.072 }
+        .SmoothUnion { k: 0.030 }
+        // Cheekbones
+        .Sphere { center: v(-0.046, 0.145, 0.056), radius: 0.032 }
+        .SmoothUnion { k: 0.020 }
+        .Sphere { center: v(0.046, 0.145, 0.056), radius: 0.032 }
+        .SmoothUnion { k: 0.020 }
+        // Brow ridge
+        .Capsule { a: v(-0.042, 0.184, 0.068), b: v(0.042, 0.184, 0.068), radius: 0.018 }
+        .SmoothUnion { k: 0.014 }
+        // Nose bridge + tip
+        .Capsule { a: v(0.0, 0.174, 0.076), b: v(0.0, 0.136, 0.104), radius: 0.013 }
+        .SmoothUnion { k: 0.012 }
+        // Ears
+        .Sphere { center: v(-0.092, 0.156, -0.008), radius: 0.019 }
+        .SmoothUnion { k: 0.008 }
+        .Sphere { center: v(0.092, 0.156, -0.008), radius: 0.019 }
+        .SmoothUnion { k: 0.008 }
+        // Gentle brow-line shading (no deep hollow sockets)
+        .Sphere { center: v(-0.031, 0.165, 0.095), radius: 0.011 }
+        .SmoothSubtract { k: 0.006 }
+        .Sphere { center: v(0.031, 0.165, 0.095), radius: 0.011 }
+        .SmoothSubtract { k: 0.006 }
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.13, -0.04, -0.13), max: v(0.13, 0.29, 0.13)
+        nx: 30u32, ny: 38u32, nz: 30u32
+    })?
+}
+
+/// Separate lower jaw & chin (pivots cleanly at TMJ to animate speaking!).
+priv fn build_jaw_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        // Lower jawline + chin (local origin at jaw pivot near ears/neck)
+        .Capsule { a: v(-0.044, -0.026, 0.032), b: v(0.044, -0.026, 0.032), radius: 0.028 }
+        .Sphere { center: v(0.0, -0.042, 0.054), radius: 0.034 }
+        .SmoothUnion { k: 0.024 }
+        .Capsule { a: v(0.0, -0.010, 0.008), b: v(0.0, -0.034, 0.046), radius: 0.042 }
+        .SmoothUnion { k: 0.022 }
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.08, -0.09, -0.04), max: v(0.08, 0.04, 0.10)
+        nx: 20u32, ny: 18u32, nz: 20u32
+    })?
+}
+
+/// Classic tailored side-parted dark presidential hair fitted closely to the skull.
+priv fn build_hair_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        .Sphere { center: v(0.0, 0.186, -0.014), radius: 0.098 }
+        // Tailored crown volume (no puffy helmet sides)
+        .Capsule { a: v(-0.034, 0.214, 0.010), b: v(0.036, 0.210, 0.016), radius: 0.056 }
+        .SmoothUnion { k: 0.024 }
+        // Tapered back to nape
+        .Capsule { a: v(0.0, 0.096, -0.066), b: v(0.0, 0.180, -0.046), radius: 0.054 }
+        .SmoothUnion { k: 0.024 }
+        // Carve clean high forehead & face opening
+        .Sphere { center: v(0.0, 0.130, 0.088), radius: 0.105 }
+        .SmoothSubtract { k: 0.016 }
+        .Plane { point: v(0.0, 0.082, -0.042), normal: v(0.0, -0.92, -0.39) }
+        .SmoothIntersect { k: 0.012 }
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.12, 0.05, -0.14), max: v(0.12, 0.30, 0.12)
+        nx: 28u32, ny: 30u32, nz: 28u32
+    })?
+}
+
+/// Tailored formal suit torso with structured shoulders & crisp V-neck lapel opening.
+priv fn build_suit_torso() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        .Box { center: v(0.0, 0.285, 0.0), half: v(0.142, 0.235, 0.074), radius: 0.054 }
+        .Box { center: v(0.0, 0.405, -0.004), half: v(0.168, 0.115, 0.078), radius: 0.056 }
+        .SmoothUnion { k: 0.070 }
+        // Structured broad suit shoulders
+        .Capsule { a: v(0.0, 0.545, -0.008), b: v(-0.195, 0.482, -0.008), radius: 0.070 }
+        .SmoothUnion { k: 0.056 }
+        .Capsule { a: v(0.0, 0.545, -0.008), b: v(0.195, 0.482, -0.008), radius: 0.070 }
+        .SmoothUnion { k: 0.056 }
+        // Suit collar ring
+        .Cylinder { a: v(0.0, 0.535, -0.008), b: v(0.0, 0.605, -0.008), radius: 0.086 }
+        .SmoothUnion { k: 0.020 }
+        // Carve neck + deep front V-opening for crisp white shirt & celeste tie
+        .Cylinder { a: v(0.0, 0.51, 0.004), b: v(0.0, 0.65, 0.004), radius: 0.064 }
+        .Subtract
+        .Box { center: v(0.0, 0.495, 0.082), half: v(0.052, 0.135, 0.055), radius: 0.012 }
+        .Subtract
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.29, -0.02, -0.18), max: v(0.29, 0.65, 0.18)
+        nx: 38u32, ny: 44u32, nz: 28u32
+    })?
+}
+
+priv fn build_limb_mesh(r_top: f32, r_mid: f32, r_bot: f32, length: f32) -> bloodshot.Mesh3D {
+    let path = [
+        p3(0.0, -length - r_bot * 0.42)
+        p3(r_bot * 0.72, -length - r_bot * 0.20)
+        p3(r_bot, -length)
+        p3(r_bot * 1.02, -length * 0.84)
+        p3(r_mid, -length * 0.48)
+        p3(r_top * 0.96, -length * 0.14)
+        p3(r_top, 0.0)
+        p3(r_top * 0.78, r_top * 0.42)
+        p3(0.0, r_top * 0.62)
+    ]
+    bloodshot.Mesh3D.lathe(path, 22)
+}
+
+priv fn build_hand_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        .Capsule { a: v(0.0, 0.015, 0.0), b: v(0.0, -0.045, 0.0), radius: 0.024 }
+        .Box { center: v(0.0, -0.055, 0.002), half: v(0.027, 0.036, 0.010), radius: 0.012 }
+        .SmoothUnion { k: 0.018 }
+        .Capsule { a: v(-0.017, -0.088, 0.004), b: v(-0.016, -0.144, 0.014), radius: 0.009 }
+        .SmoothUnion { k: 0.012 }
+        .Capsule { a: v(0.002, -0.090, 0.005), b: v(0.002, -0.150, 0.016), radius: 0.009 }
+        .SmoothUnion { k: 0.012 }
+        .Capsule { a: v(0.019, -0.086, 0.004), b: v(0.018, -0.138, 0.014), radius: 0.008 }
+        .SmoothUnion { k: 0.012 }
+        .Capsule { a: v(-0.028, -0.046, 0.010), b: v(-0.046, -0.086, 0.022), radius: 0.009 }
+        .SmoothUnion { k: 0.012 }
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.065, -0.168, -0.035), max: v(0.050, 0.045, 0.045)
+        nx: 18u32, ny: 24u32, nz: 14u32
+    })?
+}
+
+/// Golden spear finial (lanza ceremonial) for Argentine flagpoles.
+priv fn build_finial_mesh() -> bloodshot.Mesh3D {
+    let path = [
+        p3(0.0, 0.0), p3(0.026, 0.0), p3(0.034, 0.025), p3(0.018, 0.055)
+        p3(0.036, 0.115), p3(0.022, 0.185), p3(0.006, 0.255), p3(0.0, 0.280)
+    ]
+    bloodshot.Mesh3D.lathe(path, 20)
+}
+
+/// Broadcast microphone windscreen capsule.
+priv fn build_mic_head() -> bloodshot.Mesh3D {
+    let path = [
+        p3(0.0, 0.0), p3(0.011, 0.0), p3(0.016, 0.014), p3(0.017, 0.048)
+        p3(0.013, 0.062), p3(0.0, 0.068)
+    ]
+    bloodshot.Mesh3D.lathe(path, 16)
+}
+
+// ── Live Controls (--set) ────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Settings {
+    exposure: f32
+    clay: f32
+    key_power: f32
+    gesture_amp: f32
+}
+
+priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let exposure = params.float(bloodshot.FloatParam {
+        name: "exposure", domain: .Look, initial: 1.15, min: 0.4, max: 2.5
+        help: "Camera exposure"
+    })?
+    let clay = params.float(bloodshot.FloatParam {
+        name: "clay", domain: .Look, initial: 0.0, min: 0.0, max: 1.0
+        help: "Set 1.0 for textureless greybox/clay preview mode"
+    })?
+    let key_power = params.float(bloodshot.FloatParam {
+        name: "key_power", domain: .Look, initial: 1.0, min: 0.3, max: 2.5
+        help: "Studio broadcast key light intensity multiplier"
+    })?
+    let gesture_amp = params.float(bloodshot.FloatParam {
+        name: "gesture_amp", domain: .Geo, initial: 1.0, min: 0.0, max: 1.6
+        help: "Oratorical hand & head gesture amplitude"
+    })?
+    Settings {
+        exposure: exposure.to_f32()
+        clay: clay.to_f32()
+        key_power: key_power.to_f32()
+        gesture_amp: gesture_amp.to_f32()
+    }
+}
+
+priv fn apply_clay(clay_amt: f32, m: bloodshot.Material3D) -> bloodshot.Material3D {
+    if clay_amt >= 0.5f32 {
+        bloodshot.Material3D { albedo: srgb(188u8, 192u8, 198u8), roughness: 0.78 }
+    } else {
+        m
+    }
+}
+
+// ── Scene Asset Bank ─────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct PresidenteRig {
+    settings: Settings
+    panel: bloodshot.MeshId
+    unit_box: bloodshot.MeshId
+    round_box: bloodshot.MeshId
+    cyl_mesh: bloodshot.MeshId
+    head: bloodshot.MeshId
+    jaw: bloodshot.MeshId
+    hair: bloodshot.MeshId
+    torso: bloodshot.MeshId
+    upper_arm: bloodshot.MeshId
+    forearm: bloodshot.MeshId
+    hand: bloodshot.MeshId
+    finial: bloodshot.MeshId
+    mic_head: bloodshot.MeshId
+    flag_panel: bloodshot.MeshId
+    crest_panel: bloodshot.MeshId
+    salon_hdr: bloodshot.Map3D
+    flag_map: bloodshot.Map3D
+    crest_map: bloodshot.Map3D
+}
+
+// ── Speech Cadence, Blinking & Gesture Animation (20 Seconds) ────────────────
+
+/// Phrase envelope across 20s: 4 distinct oratorical sentences with natural pauses.
+priv fn phrase_env(t: f32) -> f32 {
+    let p1 = smoothstep(0.55f32, 0.90f32, t) * (1.0f32 - smoothstep(4.55f32, 4.95f32, t))
+    let p2 = smoothstep(5.55f32, 5.90f32, t) * (1.0f32 - smoothstep(9.65f32, 10.05f32, t))
+    let p3 = smoothstep(10.65f32, 11.00f32, t) * (1.0f32 - smoothstep(15.05f32, 15.45f32, t))
+    let p4 = smoothstep(16.00f32, 16.35f32, t) * (1.0f32 - smoothstep(19.10f32, 19.55f32, t))
+    ui.clamp01(p1 + p2 + p3 + p4)
+}
+
+/// Natural syllable jaw opening (0..1) modulated by speech phrases.
+priv fn speech_open(t: f32) -> f32 {
+    let env = phrase_env(t)
+    let syl = 0.50f32 + 0.34f32 * std.f32.sin(t * 21.5f32)
+            + 0.22f32 * std.f32.sin(t * 13.7f32 + 1.1f32)
+            + 0.14f32 * std.f32.cos(t * 31.3f32)
+    env * ui.clamp01(syl)
+}
+
+/// Natural eye blink (returns 1.0 when open, 0.08 when closed).
+priv fn eye_openness(t: f32) -> f32 {
+    let blinks: [f32; 5] = [2.45, 6.20, 9.95, 13.80, 17.35]
+    let closed = 0.0f32
+    for i in 0..5 {
+        let d = std.f32.abs(t - blinks[i])
+        if d < 0.11f32 {
+            let b = 1.0f32 - d / 0.11f32
+            closed = std.num.max<f32>(closed, b * b)
+        }
+    }
+    lerpf(1.0f32, 0.08f32, closed)
+}
+
+// ── Emit President Speaking to Camera ────────────────────────────────────────
+
+priv fn draw_president(r: PresidenteRig, mut s: bloodshot.Scene3D, t: f32) {
+    let cl = r.settings.clay
+    let amp = r.settings.gesture_amp
+    let speak = speech_open(t)
+    let env = phrase_env(t)
+    let blink = eye_openness(t)
+
+    let mat_suit = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(20u8, 28u8, 46u8), roughness: 0.74, grain: .WeaveTwill
+        texture_scale: 95.0, texture_strength: 0.28, fuzz_weight: 0.14, fuzz_roughness: 0.65
+        fuzz_color: srgb(44u8, 56u8, 82u8)
+    })
+    let mat_shirt = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(238u8, 240u8, 244u8), roughness: 0.78, grain: .WeavePlain
+        texture_scale: 120.0, texture_strength: 0.20
+    })
+    let mat_tie = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(82u8, 152u8, 214u8), roughness: 0.42, clearcoat: 0.22, coat_roughness: 0.32
+    })
+    let mat_sash_blue = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(108u8, 170u8, 224u8), roughness: 0.36, clearcoat: 0.30, coat_roughness: 0.28
+    })
+    let mat_sash_white = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(244u8, 244u8, 240u8), roughness: 0.38, clearcoat: 0.25, coat_roughness: 0.30
+    })
+    let mat_gold = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(236u8, 188u8, 68u8), roughness: 0.24, metallic: 0.92
+    })
+    let mat_skin = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(212u8, 162u8, 132u8), roughness: 0.48
+        subsurface: 0.008, subsurface_radius: v(0.014, 0.005, 0.003)
+    })
+    let mat_hair = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(30u8, 22u8, 18u8), roughness: 0.76, fuzz_weight: 0.24, fuzz_roughness: 0.60
+        fuzz_color: srgb(58u8, 44u8, 36u8), grain: .Knit, texture_scale: 110.0, texture_strength: 0.30
+    })
+    let mat_sclera = apply_clay(cl, bloodshot.Material3D { albedo: srgb(236u8, 234u8, 230u8), roughness: 0.14 })
+    let mat_iris = apply_clay(cl, bloodshot.Material3D { albedo: srgb(28u8, 42u8, 56u8), roughness: 0.10, clearcoat: 0.90, coat_roughness: 0.05 })
+    let mat_lip = apply_clay(cl, bloodshot.Material3D { albedo: srgb(168u8, 104u8, 92u8), roughness: 0.44 })
+    let mat_mouth_in = apply_clay(cl, bloodshot.Material3D { albedo: srgb(44u8, 18u8, 20u8), roughness: 0.85 })
+    let mat_teeth = apply_clay(cl, bloodshot.Material3D { albedo: srgb(238u8, 234u8, 224u8), roughness: 0.25 })
+
+    // Subtle breathing & oratorical body sway behind podium
+    let breath = 0.007f32 * std.f32.sin(t * 1.65f32)
+    let lean_fwd = (0.025f32 + 0.045f32 * smoothstep(11.0f32, 14.5f32, t) * (1.0f32 - smoothstep(16.2f32, 18.2f32, t))) * amp
+    let torso_yaw = (0.045f32 * std.f32.sin(t * 0.55f32) + 0.03f32 * std.f32.sin(t * 1.15f32) * env) * amp
+    let hip_y = 0.96f32 + breath
+
+    let root = bloodshot.Transform3D.at(v(0.0, hip_y, 0.0))
+    let torso_xf = root.compose(bloodshot.Transform3D {}.yaw(torso_yaw).pitch(lean_fwd))
+
+    // Lower hips / trousers behind lectern
+    s.instance(r.round_box, root.compose(xf_box(v(0.0, -0.46, 0.0), v(0.32, 0.92, 0.20))), mat_suit)
+    // Tailored dark navy suit torso
+    s.instance(r.torso, torso_xf, mat_suit)
+    // Crisp white dress shirt chest + collar
+    s.instance(r.round_box, torso_xf.compose(xf_box(v(0.0, 0.445, 0.064), v(0.115, 0.22, 0.036))), mat_shirt)
+    s.instance(r.round_box, torso_xf.compose(xf_box(v(-0.042, 0.555, 0.056), v(0.048, 0.045, 0.022)).rotated_about(v(0.0, 0.0, 1.0), deg(-18.0))), mat_shirt)
+    s.instance(r.round_box, torso_xf.compose(xf_box(v(0.042, 0.555, 0.056), v(0.048, 0.045, 0.022)).rotated_about(v(0.0, 0.0, 1.0), deg(18.0))), mat_shirt)
+    // Suit lapels flanking V-opening
+    s.instance(r.round_box, torso_xf.compose(xf_box(v(-0.072, 0.455, 0.088), v(0.052, 0.21, 0.024)).rotated_about(v(0.0, 0.0, 1.0), deg(-14.0))), mat_suit)
+    s.instance(r.round_box, torso_xf.compose(xf_box(v(0.072, 0.455, 0.088), v(0.052, 0.21, 0.024)).rotated_about(v(0.0, 0.0, 1.0), deg(14.0))), mat_suit)
+    // Celeste silk tie knot + blade
+    s.instance(r.round_box, torso_xf.compose(xf_box(v(0.0, 0.525, 0.092), v(0.032, 0.034, 0.024))), mat_tie)
+    s.instance(r.round_box, torso_xf.compose(xf_box(v(0.0, 0.415, 0.092), v(0.044, 0.20, 0.016))), mat_tie)
+
+    // Banda Presidencial Argentina (diagonal right-shoulder -> left-hip, celeste / white / celeste + gold Sol de Mayo)
+    let sash_xf = torso_xf.compose(
+        bloodshot.Transform3D.at(v(0.0, 0.355, 0.126)).rotated_about(v(0.0, 0.0, 1.0), deg(40.0))
+    )
+    s.instance(r.round_box, sash_xf.compose(xf_box(v(0.0, 0.028, 0.0), v(0.47, 0.028, 0.018))), mat_sash_blue)
+    s.instance(r.round_box, sash_xf.compose(xf_box(v(0.0, 0.000, 0.002), v(0.47, 0.028, 0.018))), mat_sash_white)
+    s.instance(r.round_box, sash_xf.compose(xf_box(v(0.0, -0.028, 0.0), v(0.47, 0.028, 0.018))), mat_sash_blue)
+    // Golden Sol de Mayo emblem centered on sash
+    s.instance(r.cyl_mesh, torso_xf.compose(bloodshot.Transform3D.at(v(0.01, 0.362, 0.140)).pitch(deg(90.0)).scaled(0.046, 0.010, 0.046)), mat_gold)
+    // Gold lapel pin on left lapel
+    s.instance(r.cyl_mesh, torso_xf.compose(bloodshot.Transform3D.at(v(0.082, 0.475, 0.104)).pitch(deg(90.0)).scaled(0.016, 0.008, 0.016)), mat_gold)
+
+    // ── Head, Expressive Eyes, Eyebrows & Speaking Jaw ─────────────────────
+    let head_nod = (0.045f32 * std.f32.sin(t * 2.1f32) * env + 0.022f32 * std.f32.sin(t * 4.7f32) * speak) * amp
+    let head_yaw = (-torso_yaw * 0.65f32 + 0.055f32 * std.f32.sin(t * 0.85f32) * env) * amp
+    let head_roll = 0.032f32 * std.f32.sin(t * 0.72f32 + 0.5f32) * amp
+    let head_xf = torso_xf.compose(
+        bloodshot.Transform3D.at(v(0.0, 0.562f32, 0.006f32))
+            .yaw(head_yaw).pitch(head_nod - 0.02f32).rotated_about(v(0.0, 0.0, 1.0), head_roll)
+    )
+    s.instance(r.head, head_xf, mat_skin)
+    s.instance(r.hair, head_xf, mat_hair)
+
+    // Animated lower jaw opening cleanly with speech_open(t)
+    let jaw_pitch = deg(2.0f32 + 12.5f32 * speak)
+    let jaw_xf = head_xf.compose(bloodshot.Transform3D.at(v(0.0, 0.120, 0.018)).pitch(jaw_pitch))
+    s.instance(r.jaw, jaw_xf, mat_skin)
+
+    // Mouth cavity, subtle teeth & animated upper/lower lips
+    let mouth_h = 0.006f32 + 0.016f32 * speak
+    s.instance(r.round_box, head_xf.compose(xf_box(v(0.0, 0.108f32 - 0.005f32 * speak, 0.084), v(0.042, mouth_h, 0.018))), mat_mouth_in)
+    if speak > 0.22f32 {
+        s.instance(r.round_box, head_xf.compose(xf_box(v(0.0, 0.112f32, 0.086), v(0.032, 0.006, 0.010))), mat_teeth)
+    }
+    s.instance(r.round_box, head_xf.compose(xf_box(v(0.0, 0.116f32, 0.091), v(0.044, 0.007, 0.010))), mat_lip)
+    s.instance(r.round_box, head_xf.compose(xf_box(v(0.0, 0.104f32 - 0.012f32 * speak, 0.090), v(0.040, 0.008, 0.011))), mat_lip)
+
+    // Expressive eyes (sclera + iris) + blinking eyelids + animated eyebrows
+    let brow_lift = 0.0055f32 * speak + 0.004f32 * smoothstep(11.5f32, 13.5f32, t) * (1.0f32 - smoothstep(14.5f32, 16.0f32, t))
+    for side in 0..2 {
+        let sgn: f32 = if side == 0 { -1.0f32 } else { 1.0f32 }
+        let ex = sgn * 0.031f32
+        s.instance(r.round_box, head_xf.compose(xf_box(v(ex, 0.165, 0.082), v(0.022, 0.012 * blink, 0.012))), mat_sclera)
+        s.instance(r.cyl_mesh, head_xf.compose(bloodshot.Transform3D.at(v(ex, 0.165, 0.088)).pitch(deg(90.0)).scaled(0.010, 0.004, 0.010 * blink)), mat_iris)
+        // Upper eyelid
+        s.instance(r.round_box, head_xf.compose(xf_box(v(ex, 0.171f32 - 0.005f32 * (1.0f32 - blink), 0.084), v(0.024, 0.006, 0.012))), mat_skin)
+        // Expressive eyebrow
+        s.instance(r.round_box, head_xf.compose(xf_box(v(ex, 0.184f32 + brow_lift, 0.084), v(0.028, 0.0075, 0.010)).rotated_about(v(0.0, 0.0, 1.0), sgn * deg(-5.0))), mat_hair)
+    }
+
+    // ── Articulated Arms & Oratorical Hand Gestures ────────────────────────
+    // Gestures peak during active sentences and rest gracefully on the lectern during pauses.
+    let g_right = (smoothstep(1.8f32, 2.5f32, t) * (1.0f32 - smoothstep(4.6f32, 5.2f32, t))
+                 + smoothstep(7.2f32, 8.0f32, t) * (1.0f32 - smoothstep(10.0f32, 10.6f32, t))
+                 + smoothstep(11.6f32, 12.4f32, t) * (1.0f32 - smoothstep(15.2f32, 16.0f32, t))) * amp
+    let g_left = (smoothstep(6.8f32, 7.6f32, t) * (1.0f32 - smoothstep(9.8f32, 10.5f32, t))
+                + smoothstep(13.2f32, 14.0f32, t) * (1.0f32 - smoothstep(16.8f32, 17.6f32, t))) * amp
+    let beat_r = std.f32.sin(t * 3.4f32) * 0.14f32 * g_right
+    let beat_l = std.f32.sin(t * 3.1f32 + 0.9f32) * 0.14f32 * g_left
+
+    // Right arm (viewer's left: -X in speaker space)
+    let r_sh_pitch = -0.34f32 - 0.36f32 * g_right + beat_r
+    let r_el_pitch = -0.78f32 - 0.34f32 * g_right + beat_r * 0.7f32
+    let r_sh = torso_xf.compose(
+        bloodshot.Transform3D.at(v(-0.212f32, 0.478f32, 0.0f32))
+            .rotated_about(v(0.0, 0.0, 1.0), deg(-10.0f32 - 6.0f32 * g_right)).pitch(r_sh_pitch)
+    )
+    s.instance(r.upper_arm, r_sh, mat_suit)
+    let r_el = r_sh.compose(bloodshot.Transform3D.at(v(0.0, -0.30f32, 0.0)).pitch(r_el_pitch).yaw(deg(14.0f32)))
+    s.instance(r.forearm, r_el, mat_suit)
+    // White shirt cuff peek
+    s.instance(r.cyl_mesh, r_el.compose(xf_box(v(0.0, -0.268f32, 0.0), v(0.072, 0.022, 0.072))), mat_shirt)
+    let r_hand = r_el.compose(bloodshot.Transform3D.at(v(0.0, -0.275f32, 0.0)).pitch(deg(25.0f32 * g_right)))
+    s.instance(r.hand, r_hand, mat_skin)
+
+    // Left arm (viewer's right: +X in speaker space)
+    let l_sh_pitch = -0.34f32 - 0.34f32 * g_left + beat_l
+    let l_el_pitch = -0.78f32 - 0.32f32 * g_left + beat_l * 0.7f32
+    let l_sh = torso_xf.compose(
+        bloodshot.Transform3D.at(v(0.212f32, 0.478f32, 0.0f32))
+            .rotated_about(v(0.0, 0.0, 1.0), deg(10.0f32 + 6.0f32 * g_left)).pitch(l_sh_pitch)
+    )
+    s.instance(r.upper_arm, l_sh, mat_suit)
+    let l_el = l_sh.compose(bloodshot.Transform3D.at(v(0.0, -0.30f32, 0.0)).pitch(l_el_pitch).yaw(deg(-14.0f32)))
+    s.instance(r.forearm, l_el, mat_suit)
+    s.instance(r.cyl_mesh, l_el.compose(xf_box(v(0.0, -0.268f32, 0.0), v(0.072, 0.022, 0.072))), mat_shirt)
+    let l_hand = l_el.compose(bloodshot.Transform3D.at(v(0.0, -0.275f32, 0.0)).scaled(-1.0, 1.0, 1.0).pitch(deg(25.0f32 * g_left)))
+    s.instance(r.hand, l_hand, mat_skin)
+}
+
+// ── Emit Presidential Lectern, Microphones, Flags & Salón Blanco Set ─────────
+
+priv fn draw_lectern(r: PresidenteRig, mut s: bloodshot.Scene3D) {
+    let cl = r.settings.clay
+    let mat_walnut = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(62u8, 34u8, 20u8), roughness: 0.32, clearcoat: 0.55, coat_roughness: 0.18
+    })
+    let mat_brass = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(228u8, 182u8, 72u8), roughness: 0.24, metallic: 0.90
+    })
+    let mat_crest = apply_clay(cl, bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.crest_map, roughness: 0.34, clearcoat: 0.45, coat_roughness: 0.18
+    })
+    let mat_mic_metal = apply_clay(cl, bloodshot.Material3D { albedo: srgb(30u8, 32u8, 36u8), roughness: 0.32, metallic: 0.85 })
+    let mat_mic_foam = apply_clay(cl, bloodshot.Material3D { albedo: srgb(24u8, 24u8, 28u8), roughness: 0.92 })
+    let mat_paper = apply_clay(cl, bloodshot.Material3D { albedo: srgb(242u8, 238u8, 228u8), roughness: 0.82 })
+    let mat_led = bloodshot.Material3D { albedo: srgb(255u8, 20u8, 20u8), emission: v(4.5, 0.15, 0.15), roughness: 0.3 }
+
+    let lz = 0.54f32
+    // Stepped plinth base
+    s.instance(r.round_box, xf_box(v(0.0, 0.04, lz), v(0.76, 0.08, 0.56)), mat_walnut)
+    // Main column + sculpted front fascia
+    s.instance(r.round_box, xf_box(v(0.0, 0.60, lz), v(0.64, 1.06, 0.42)), mat_walnut)
+    // Brass vertical accent trim ribs
+    s.instance(r.unit_box, xf_box(v(-0.29, 0.60, lz + 0.215), v(0.016, 0.96, 0.016)), mat_brass)
+    s.instance(r.unit_box, xf_box(v(0.29, 0.60, lz + 0.215), v(0.016, 0.96, 0.016)), mat_brass)
+    s.instance(r.unit_box, xf_box(v(0.0, 1.11, lz + 0.225), v(0.74, 0.022, 0.022)), mat_brass)
+    // Slanted lectern top desk
+    s.instance(r.round_box, bloodshot.Transform3D.at(v(0.0, 1.15, lz + 0.02)).pitch(deg(-10.0)).scaled(0.78, 0.06, 0.52), mat_walnut)
+    // Speech script pages resting on lectern
+    s.instance(r.unit_box, bloodshot.Transform3D.at(v(0.0, 1.186, lz + 0.01)).pitch(deg(-10.0)).scaled(0.32, 0.008, 0.24), mat_paper)
+    // Front Presidential Crest Plaque (facing +Z toward camera)
+    s.instance(r.crest_panel, bloodshot.Transform3D.at(v(0.0, 0.86, lz + 0.218)), mat_crest)
+
+    // Dual broadcast gooseneck microphones (left & right of script, angled toward speaker)
+    for side in 0..2 {
+        let sgn: f32 = if side == 0 { -1.0f32 } else { 1.0f32 }
+        let mx = sgn * 0.14f32
+        s.instance(r.cyl_mesh, xf_box(v(mx, 1.18, lz + 0.10), v(0.036, 0.022, 0.036)), mat_mic_metal)
+        // Lower stem rising up & back
+        let stem1 = bloodshot.Transform3D.at(v(mx, 1.255, lz + 0.06)).pitch(deg(-24.0)).rotated_about(v(0.0, 0.0, 1.0), sgn * deg(10.0))
+        s.instance(r.cyl_mesh, stem1.scaled(0.008, 0.16, 0.008), mat_mic_metal)
+        // Upper gooseneck angled toward mouth
+        let stem2 = bloodshot.Transform3D.at(v(mx * 0.72f32, 1.335, lz - 0.015)).pitch(deg(-52.0)).rotated_about(v(0.0, 0.0, 1.0), sgn * deg(22.0))
+        s.instance(r.cyl_mesh, stem2.scaled(0.007, 0.14, 0.007), mat_mic_metal)
+        // Red ON-AIR collar ring + foam capsule
+        s.instance(r.cyl_mesh, bloodshot.Transform3D.at(v(mx * 0.52f32, 1.372, lz - 0.068)).pitch(deg(-62.0)).scaled(0.016, 0.008, 0.016), mat_led)
+        s.instance(r.mic_head, bloodshot.Transform3D.at(v(mx * 0.50f32, 1.375, lz - 0.072)).pitch(deg(-62.0)).rotated_about(v(0.0, 0.0, 1.0), sgn * deg(24.0)), mat_mic_foam)
+    }
+}
+
+priv fn draw_argentine_flag(r: PresidenteRig, mut s: bloodshot.Scene3D, fx: f32, fz: f32, yaw_deg: f32) {
+    let cl = r.settings.clay
+    let mat_pole = apply_clay(cl, bloodshot.Material3D { albedo: srgb(76u8, 44u8, 24u8), roughness: 0.34, clearcoat: 0.45 })
+    let mat_gold = apply_clay(cl, bloodshot.Material3D { albedo: srgb(236u8, 190u8, 72u8), roughness: 0.22, metallic: 0.92 })
+    let mat_flag = apply_clay(cl, bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.flag_map, roughness: 0.72, grain: .WeavePlain
+        texture_scale: 80.0, texture_strength: 0.20, fuzz_weight: 0.14, fuzz_roughness: 0.60
+    })
+
+    let base_xf = bloodshot.Transform3D.at(v(fx, 0.0, fz)).yaw(deg(yaw_deg))
+    // Ceremonial turned pedestal base + wooden staff + golden spear finial
+    s.instance(r.cyl_mesh, base_xf.compose(xf_box(v(0.0, 0.06, 0.0), v(0.36, 0.12, 0.36))), mat_gold)
+    s.instance(r.cyl_mesh, base_xf.compose(xf_box(v(0.0, 1.32, 0.0), v(0.042, 2.52, 0.042))), mat_pole)
+    s.instance(r.finial, base_xf.compose(bloodshot.Transform3D.at(v(0.0, 2.56, 0.0))), mat_gold)
+    // Horizontal ceremonial crossbar so the Argentine flag & Sol de Mayo read cleanly!
+    s.instance(r.cyl_mesh, base_xf.compose(bloodshot.Transform3D.at(v(0.0, 2.42, 0.025)).rotated_about(v(0.0, 0.0, 1.0), deg(90.0)).scaled(0.022, 1.18, 0.022)), mat_gold)
+    s.instance(r.flag_panel, base_xf.compose(bloodshot.Transform3D.at(v(0.0, 2.02, 0.032))), mat_flag)
+}
+
+priv fn draw_salon_blanco(r: PresidenteRig, mut s: bloodshot.Scene3D) {
+    let cl = r.settings.clay
+    let mat_plaster = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(228u8, 220u8, 204u8), roughness: 0.72, grain: .Paper
+        texture_scale: 28.0, texture_strength: 0.16
+    })
+    let mat_trim = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(242u8, 236u8, 224u8), roughness: 0.56
+    })
+    let mat_gold = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(228u8, 184u8, 76u8), roughness: 0.26, metallic: 0.88
+    })
+    let mat_wood_floor = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(76u8, 48u8, 30u8), roughness: 0.34, clearcoat: 0.42, coat_roughness: 0.22
+    })
+    let mat_carpet = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(122u8, 24u8, 28u8), roughness: 0.90, grain: .WeaveTwill
+        texture_scale: 85.0, texture_strength: 0.35
+    })
+    let mat_wainscot = apply_clay(cl, bloodshot.Material3D {
+        albedo: srgb(198u8, 188u8, 170u8), roughness: 0.60
+    })
+
+    // Parquet floor & ceremonial crimson runner
+    s.instance(r.unit_box, xf_box(v(0.0, -0.04, 0.0), v(12.0, 0.08, 10.0)), mat_wood_floor)
+    s.instance(r.unit_box, xf_box(v(0.0, 0.004, 0.4), v(2.6, 0.012, 6.4)), mat_carpet)
+    s.instance(r.unit_box, xf_box(v(-1.26, 0.006, 0.4), v(0.05, 0.012, 6.4)), mat_gold)
+    s.instance(r.unit_box, xf_box(v(1.26, 0.006, 0.4), v(0.05, 0.012, 6.4)), mat_gold)
+
+    // Back wall of Salón Blanco (z = -2.35) + side walls + coffered ceiling
+    s.instance(r.unit_box, xf_box(v(0.0, 2.2, -2.42), v(11.0, 4.6, 0.16)), mat_plaster)
+    s.instance(r.unit_box, xf_box(v(-4.8, 2.2, 0.5), v(0.16, 4.6, 8.0)), mat_plaster)
+    s.instance(r.unit_box, xf_box(v(4.8, 2.2, 0.5), v(0.16, 4.6, 8.0)), mat_plaster)
+    s.instance(r.unit_box, xf_box(v(0.0, 4.4, 0.5), v(11.0, 0.16, 8.5)), mat_trim)
+
+    // Wainscoting chair rail & gilded cornice molding
+    s.instance(r.unit_box, xf_box(v(0.0, 0.46, -2.30), v(10.6, 0.92, 0.08)), mat_wainscot)
+    s.instance(r.unit_box, xf_box(v(0.0, 0.94, -2.26), v(10.6, 0.07, 0.12)), mat_trim)
+    s.instance(r.unit_box, xf_box(v(0.0, 0.98, -2.24), v(10.6, 0.025, 0.13)), mat_gold)
+    s.instance(r.unit_box, xf_box(v(0.0, 3.85, -2.22), v(10.6, 0.18, 0.24)), mat_trim)
+    s.instance(r.unit_box, xf_box(v(0.0, 3.74, -2.18), v(10.6, 0.04, 0.20)), mat_gold)
+
+    // 4 Neoclassical Columns framing the presidential backdrop
+    let col_xs: [f32; 4] = [-3.0, -1.45, 1.45, 3.0]
+    for i in 0..4 {
+        let cx = col_xs[i]
+        s.instance(r.round_box, xf_box(v(cx, 0.18, -2.12), v(0.46, 0.36, 0.46)), mat_trim)
+        s.instance(r.cyl_mesh, xf_box(v(cx, 1.98, -2.12), v(0.32, 3.24, 0.32)), mat_trim)
+        s.instance(r.round_box, xf_box(v(cx, 3.62, -2.12), v(0.46, 0.22, 0.46)), mat_gold)
+        s.instance(r.round_box, xf_box(v(cx, 3.74, -2.12), v(0.52, 0.12, 0.52)), mat_trim)
+    }
+
+    // Center neoclassical recessed architectural panel with gilded molding
+    s.instance(r.unit_box, xf_box(v(0.0, 2.32, -2.30), v(1.92, 2.28, 0.04)), mat_gold)
+    s.instance(r.unit_box, xf_box(v(0.0, 2.32, -2.27), v(1.80, 2.16, 0.05)), mat_plaster)
+
+    // Decorative golden wall sconces (soft warm bokeh globes in background)
+    let mat_sconce_glow = bloodshot.Material3D {
+        albedo: srgb(255u8, 240u8, 200u8), emission: v(8.0, 6.2, 3.4), roughness: 0.2
+    }
+    let sx_list: [f32; 2] = [-2.22, 2.22]
+    for i in 0..2 {
+        let sx = sx_list[i]
+        s.instance(r.round_box, xf_box(v(sx, 2.25, -2.28), v(0.14, 0.28, 0.08)), mat_gold)
+        s.instance(r.cyl_mesh, xf_box(v(sx - 0.07, 2.40, -2.18), v(0.075, 0.14, 0.075)), mat_sconce_glow)
+        s.instance(r.cyl_mesh, xf_box(v(sx + 0.07, 2.40, -2.18), v(0.075, 0.14, 0.075)), mat_sconce_glow)
+    }
+
+    // Two ceremonial Argentine National Flags flanking the President
+    draw_argentine_flag(r, mut s, -1.05f32, -1.25f32, 18.0f32)
+    draw_argentine_flag(r, mut s, 1.05f32, -1.25f32, -18.0f32)
+}
+
+// ── Expose Scene3D + Broadcast Studio Lighting ───────────────────────────────
+
+priv fn expose_world(r: PresidenteRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, close: bloodshot.Camera3D, t: f32) {
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 24u32, bounces: 4u32, denoise_passes: 3u32, coverage_filter: 0.65
+        adaptive_error: 0.025, min_spp: 12u32
+        candidates: 6u32, neighbours: 3u32
+        exposure: r.settings.exposure, firefly_limit: 5.0
+        hdri: bloodshot.Environment3D { image: r.salon_hdr, strength: 0.55, probability: 0.20 }
+    })
+
+    let kp = r.settings.key_power
+    // 1. Broadcast Key Light (warm 4200K softbox camera-left)
+    s.area_light(r.panel, v(-1.75, 2.35, 2.25), v(0.0, 1.55, 0.10), v(0.0, 1.0, 0.0), 1.5, 1.3,
+        bloodshot.kelvin_to_rgb(4200.0).mul(26.0 * kp))
+    // 2. Neutral Fill Light (soft 5200K fill camera-right)
+    s.area_light(r.panel, v(2.15, 2.10, 2.05), v(0.0, 1.50, 0.0), v(0.0, 1.0, 0.0), 1.8, 1.4,
+        bloodshot.kelvin_to_rgb(5400.0).mul(11.5 * kp))
+    // 3. Rim / Hair Light from high back-right to separate shoulders & hair cleanly
+    s.area_light(r.panel, v(1.35, 3.10, -1.25), v(0.0, 1.62, 0.0), v(0.0, 1.0, 0.0), 1.0, 0.8,
+        bloodshot.kelvin_to_rgb(3600.0).mul(28.0 * kp))
+    // 4. Warm architectural backdrop wash lighting the Salón Blanco & Argentine flags
+    s.area_light(r.panel, v(0.0, 3.55, -0.70), v(0.0, 1.95, -2.20), v(0.0, 0.0, -1.0), 3.4, 0.9,
+        bloodshot.kelvin_to_rgb(3600.0).mul(12.5 * kp))
+
+    draw_salon_blanco(r, mut s)
+    draw_lectern(r, mut s)
+    draw_president(r, mut s, t)
+}
+
+// ── 20-Second Broadcast Cinema Camera Choreography ───────────────────────────
+
+priv fn broadcast_camera(t: f32) -> bloodshot.Camera3D {
+    // 0.0..6.0s: Dignified establishing medium shot showing lectern + flags + Salón Blanco
+    // 6.0..15.0s: Slow cinematic push-in to medium close-up as key points land
+    // 15.0..20.0s: Gentle lateral settle & steady solemn framing
+    let push = smoothstep(4.5f32, 16.5f32, t)
+    let settle = smoothstep(14.0f32, 20.0f32, t)
+    let micro_x = 0.014f32 * std.f32.sin(t * 0.45f32)
+    let micro_y = 0.008f32 * std.f32.cos(t * 0.62f32)
+
+    let eye = v(
+        lerpf(0.18f32, -0.06f32, push) + 0.06f32 * settle + micro_x
+        lerpf(1.54f32, 1.64f32, push) + micro_y
+        lerpf(2.85f32, 1.88f32, push) - 0.08f32 * settle
+    )
+    let target = v(
+        0.0f32
+        lerpf(1.42f32, 1.59f32, push)
+        0.05f32
+    )
+    let subj = v(0.0, 1.62, 0.06)
+    let fwd = target.sub(eye).unit()
+    let focus = std.num.max<f32>(1.0f32, subj.sub(eye).dot(fwd))
+    // 24mm Super35 gate, 45mm broadcast cinema prime, f/2.4 for clean shallow bokeh
+    bloodshot.Camera3D.photograph(eye, target, focus, 0.024, 0.045, 2.4)
+}
+
+impl bloodshot.Painter for PresidenteRig {
+    fn draw(r: PresidenteRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("cadena nacional", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let open = broadcast_camera(t)
+            let close = broadcast_camera(t + stage.shutter_s)
+            expose_world(r, mut stage.scene3d, open, close, t)
+
+            let frame_seed = (sample.t_ns / 40_000_000u64 + 31u64).to_u32()
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                agx_ocio: true
+                print_65mm: 0.16
+                pyramid_bloom: true
+                anamorphic_stretch: 1.15
+                bloom_threshold: 2.10
+                bloom_radius_px: 28.0
+                bloom_intensity: 0.035
+                star_intensity: 0.0
+                halation_threshold: 1.40
+                halation_intensity: 0.10
+                halation_spread: 0.30
+                diffusion: 0.04
+                ca_px: 0.20
+                vignette: 0.20
+                grain: 0.008
+                grain_size_px: 1.15
+                grain_chroma: 0.20
+                grain_seed: frame_seed
+                toe_lift: 0.008
+                toe_warmth: 0.04
+                print_warmth: 0.06
+                subtractive_sat: 0.10
+                log_contrast: 1.05
+                ambient_strength: 0.0
+            })
+        }
+    }
+}
+
+// ── 20-Second Ceremonial Broadcast Soundscape (48 kHz Stereo) ────────────────
+
+priv fn build_soundtrack(wav_path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur = bloodshot.ms(DURATION_MS)
+    let ens = bloodshot.Ensemble.new(dur)
+    // Dignified slow orchestral string progression (C major -> Am -> F -> G -> C)
+    ens.bow(bloodshot.Swell { start_s: 0.0, crest_s: 4.0, end_s: 10.5, hz: 130.81, level_db: -20.0, pan: -0.18 })
+    ens.bow(bloodshot.Swell { start_s: 0.5, crest_s: 4.5, end_s: 10.5, hz: 196.00, level_db: -22.0, pan: 0.20 })
+    ens.bow(bloodshot.Swell { start_s: 5.2, crest_s: 9.0, end_s: 15.2, hz: 110.00, level_db: -20.5, pan: -0.22 })
+    ens.bow(bloodshot.Swell { start_s: 9.8, crest_s: 13.5, end_s: 19.6, hz: 174.61, level_db: -21.5, pan: 0.18 })
+    ens.bow(bloodshot.Swell { start_s: 14.5, crest_s: 17.8, end_s: 19.9, hz: 261.63, level_db: -21.0, pan: 0.0 })
+    let music_tr = ens.hall(2.2, -8.5)
+
+    let foley = audio.sfx.Track.new(dur, 48000u32)
+    // Subtle lectern paper touch & microphone tap at opening / phrase transitions
+    foley.tap(bloodshot.ms(320), 160.0, 0.40, 22.0, 0.25, 0.0, 0.10)
+    foley.friction(bloodshot.ms(5100), 180.0, 520.0, 1300.0, 0.18, 0.08, 0.025)
+    foley.friction(bloodshot.ms(10250), 170.0, 480.0, 1250.0, 0.18, -0.08, 0.022)
+    foley.tap(bloodshot.ms(15600), 145.0, 0.35, 20.0, 0.22, 0.0, 0.08)
+
+    let mix = bloodshot.MixGraph.new(dur, 48000u32)
+    mix.add_music(music_tr.to_buffer(), 0, 0, dur, -4.0)
+    mix.foley = move foley
+    mix.set_reverb_sends(0.0, 0.0, 0.22)
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(wav_path, bounced.buffer)?
+}
+
+// ── Scene Construction & Entrypoint ──────────────────────────────────────────
+
+priv fn build_film(settings: Settings, wav_path: str) -> bloodshot.Scene<PresidenteRig>
+    needs { std.sys.Fs } fails { bloodshot.Error }
+{
+    let g = bloodshot.Geometry3D {}
+    let salon_hdr = make_salon_hdr(mut g)?
+    let flag_map = make_argentine_flag_map(mut g)?
+    let crest_map = make_crest_map(mut g)?
+
+    let cyl = bloodshot.Mesh3D.lathe_profile([
+        p3(0.0, -0.5), p3(0.5, -0.5), p3(0.5, 0.5), p3(0.0, 0.5)
+    ], bloodshot.LatheOptions { segments: 20u32, crease_deg: 35.0, arclen_uv: true })
+
+    let rig = PresidenteRig {
+        settings
+        panel: g.add(bloodshot.Mesh3D.panel())
+        unit_box: g.add(bloodshot.Mesh3D.slab(v(1.0, 1.0, 1.0), 0.0))
+        round_box: g.add(bloodshot.Mesh3D.slab(v(1.0, 1.0, 1.0), 0.06))
+        cyl_mesh: g.add(move cyl)
+        head: g.add(build_head_mesh()?)
+        jaw: g.add(build_jaw_mesh()?)
+        hair: g.add(build_hair_mesh()?)
+        torso: g.add(build_suit_torso()?)
+        upper_arm: g.add(build_limb_mesh(0.060, 0.052, 0.045, 0.30))
+        forearm: g.add(build_limb_mesh(0.046, 0.042, 0.036, 0.27))
+        hand: g.add(build_hand_mesh()?)
+        finial: g.add(build_finial_mesh())
+        mic_head: g.add(build_mic_head())
+        flag_panel: g.add(bloodshot.Mesh3D.slab_arclen(v(1.12, 0.72, 0.018), 0.004))
+        crest_panel: g.add(bloodshot.Mesh3D.slab_arclen(v(0.42, 0.42, 0.018), 0.006))
+        salon_hdr, flag_map, crest_map
+    }
+
+    build_soundtrack(wav_path)?
+
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Apertura")
+    seq.seek(bloodshot.ms(5500))
+    let _ = seq.beat("Discurso")
+    seq.seek(bloodshot.ms(11000))
+    let _ = seq.beat("Enfasis")
+    seq.seek(bloodshot.ms(16000))
+    let _ = seq.beat("Cierre")
+    seq.seek(bloodshot.ms(DURATION_MS))
+
+    bloodshot.Scene<PresidenteRig> {
+        title: "Cadena Nacional", duration_ns: bloodshot.ms(DURATION_MS)
+        rig: move rig, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(FPS), ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?, audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let settings = controls(mut params)?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(build_film(settings, "target/presidente.wav")?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Cadena Nacional: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

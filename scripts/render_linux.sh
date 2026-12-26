@@ -11,16 +11,47 @@ SPP="${SPP:-16}"
 FILTER_GLOSSY="${FILTER_GLOSSY:-1.2}"
 CRF="${CRF:-15}"
 CHUNK="${CHUNK:-12}"
+ENCODER="${ENCODER:-auto}"
 EXPOSURE="${EXPOSURE:-1.18}"
 MIST="${MIST:-0.015}"
 WETNESS="${WETNESS:-0.90}"
 NEON_POWER="${NEON_POWER:-1.30}"
-MODE="${1:-all}" # setup | stills | render | all
+MODE="${1:-all}" # setup | build | stills | render | all
+SCENE_ARG="${2:-}"
 
 SUDO=""
 if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
   SUDO="sudo"
 fi
+
+ensure_nvidia_vulkan() {
+  if [[ -f /usr/lib64-nvidia/libGLX_nvidia.so.0 ]]; then
+    $SUDO mkdir -p /etc/glvnd/egl_vendor.d /etc/vulkan/icd.d
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"/usr/lib64-nvidia/libEGL_nvidia.so.0"}}\n' \
+      | $SUDO tee /etc/glvnd/egl_vendor.d/10_nvidia.json >/dev/null
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"/usr/lib64-nvidia/libGLX_nvidia.so.0","api_version":"1.3.289"}}\n' \
+      | $SUDO tee /etc/vulkan/icd.d/nvidia_icd.json >/dev/null
+  fi
+}
+
+build_scene() {
+  local name="$1"
+  local src="$REPO_DIR/${name}.blood"
+  if [[ ! -f "$src" ]]; then
+    echo "Scene not found: $src" >&2
+    exit 1
+  fi
+  ensure_nvidia_vulkan
+  cp "$src" "$WORK_DIR/src/examples/flagship/${name}.blood"
+  mkdir -m 700 -p /tmp/blood-cache
+  export BLOOD_CC="$HOME/.local/bin/clang"
+  export CC="$HOME/.local/bin/clang"
+  export BLOOD_CACHE_DIR=/tmp/blood-cache
+  export WGPU_HOME="$HOME/.local/opt/wgpu-29"
+  export_runtime
+  echo "==> Building & verifying ${name}..."
+  (cd "$WORK_DIR" && ./scripts/bloodshot build "$name" && "./target/${name}" --lint)
+}
 
 setup_env() {
   echo "==> [1/4] Installing system dependencies + clang-20..."
@@ -86,24 +117,23 @@ WRAP
   if [[ ! -d "$WORK_DIR/.git" ]]; then
     git clone --depth 1 https://github.com/anomalyco/bloodshot.git "$WORK_DIR"
   fi
-  cp "$REPO_DIR/el_chino.blood" "$WORK_DIR/src/examples/flagship/el_chino.blood"
   (cd "$WORK_DIR" && ./scripts/bloodshot setup)
 
-  echo "==> [4/4] Building & CPU-verifying el_chino..."
-  mkdir -m 700 -p /tmp/blood-cache
-  export BLOOD_CC="$HOME/.local/bin/clang"
-  export CC="$HOME/.local/bin/clang"
-  export BLOOD_CACHE_DIR=/tmp/blood-cache
-  export WGPU_HOME="$HOME/.local/opt/wgpu-29"
-  export PATH="$HOME/.local/bin:$HOME/.local/opt/ffmpeg-8.1/bin:$PATH"
-  export LD_LIBRARY_PATH="$HOME/.local/opt/ffmpeg-8.1/lib:$HOME/.local/opt/wgpu-29/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  (cd "$WORK_DIR" && ./scripts/bloodshot build el_chino && ./target/el_chino --lint)
+  echo "==> [4/4] Activating NVIDIA Vulkan/EGL (if present) & building all repo scenes..."
+  ensure_nvidia_vulkan
+  for f in "$REPO_DIR"/*.blood; do
+    [[ -f "$f" ]] || continue
+    build_scene "$(basename "$f" .blood)"
+  done
   echo "==> Setup & build COMPLETE!"
 }
 
 export_runtime() {
   export PATH="$HOME/.local/bin:$HOME/.local/opt/ffmpeg-8.1/bin:$PATH"
   export LD_LIBRARY_PATH="$HOME/.local/opt/ffmpeg-8.1/lib:$HOME/.local/opt/wgpu-29/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  if [[ -d /usr/lib64-nvidia && ":$LD_LIBRARY_PATH:" != *":/usr/lib64-nvidia:"* ]]; then
+    export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/lib64-nvidia"
+  fi
 }
 
 render_stills() {
@@ -144,9 +174,16 @@ render_movie() {
   done
 
   echo "==> Muxing 144 frames + 48 kHz mastered audio -> $OUT_DIR/el_chino.mp4"
+  local vcodec_args=(-c:v libx264 -crf "$CRF")
+  if [[ "$ENCODER" == "nvenc" || ( "$ENCODER" == "auto" && -e /dev/nvidia0 ) ]]; then
+    if ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=256x256:d=0.05 -c:v h264_nvenc -f null - >/dev/null 2>&1; then
+      echo "    Using GPU encoder: h264_nvenc (CQ $CRF)"
+      vcodec_args=(-c:v h264_nvenc -preset p7 -tune hq -rc vbr -cq "$CRF" -b:v 0)
+    fi
+  fi
   ffmpeg -y -framerate 24 -i "$OUT_DIR/frames/f%d.png" \
     -i "$WORK_DIR/target/el_chino.wav" \
-    -frames:v 144 -shortest -c:v libx264 -crf "$CRF" -pix_fmt yuv420p -movflags +faststart \
+    -frames:v 144 -shortest "${vcodec_args[@]}" -pix_fmt yuv420p -movflags +faststart \
     -c:a aac -b:a 192k "$OUT_DIR/el_chino.mp4"
   ffprobe -v error -show_entries format=duration,size:stream=codec_name,width,height,r_frame_rate,sample_rate,channels \
     -of default=noprint_wrappers=1 "$OUT_DIR/el_chino.mp4"
@@ -155,8 +192,18 @@ render_movie() {
 
 case "$MODE" in
   setup)  setup_env ;;
+  build)
+    if [[ -n "$SCENE_ARG" ]]; then
+      build_scene "$SCENE_ARG"
+    else
+      for f in "$REPO_DIR"/*.blood; do
+        [[ -f "$f" ]] || continue
+        build_scene "$(basename "$f" .blood)"
+      done
+    fi
+    ;;
   stills) render_stills ;;
   render) render_movie ;;
   all)    setup_env && render_movie ;;
-  *) echo "Usage: $0 [setup|stills|render|all]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [setup|build [scene]|stills|render|all]" >&2; exit 2 ;;
 esac
