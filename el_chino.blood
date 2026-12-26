@@ -1,0 +1,1679 @@
+/// El Chino — Nocturnal A24 35mm cinematic study in Bloodshot.
+/// 23:47, Buenos Aires. After a drizzle, Martín crosses a rain-slicked porteño
+/// sidewalk into a glowing neighborhood supermercado chino.
+///
+/// Scale: 1.0 scene unit = 1.0 metre. Y-up, right-handed.
+/// Try `--params --json` and `--set exposure=1.18 --set mist=0.016 --set wetness=0.9`.
+namespace bloodshot.el_chino
+
+priv const DURATION_MS: u64 = 6000
+priv const FPS: u32 = 24u32
+
+// ── Math & Color Helpers ─────────────────────────────────────────────────────
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn p3(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+priv fn srgb(r: u8, g: u8, b: u8) -> bloodshot.V3 { bloodshot.V3.srgb(r, g, b) }
+
+priv fn rgba_srgb(r: u8, g: u8, b: u8) -> bloodshot.Rgba2D {
+    let c = srgb(r, g, b)
+    bloodshot.Rgba2D { r: c.x, g: c.y, b: c.z, a: 1.0f32 }
+}
+
+priv fn rgba_lin(r: f32, g: f32, b: f32) -> bloodshot.Rgba2D {
+    bloodshot.Rgba2D { r, g, b, a: 1.0f32 }
+}
+
+priv fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ui.clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn deg(d: f32) -> f32 { d * std.f32.PI / 180.0f32 }
+
+priv fn hash01(n: u32) -> f32 {
+    let x = n.wrapping_mul(0x27d4eb2du32) ^ (n >> 15u32)
+    let y = x.wrapping_mul(0x85ebca6bu32)
+    let z = y ^ (y >> 13u32)
+    (z & 0xFFFFu32).to_f32() / 65535.0f32
+}
+
+// ── Smooth Anti-Aliased SDF Vector Typography Engine ─────────────────────────
+
+priv fn blend_px(mut c: bloodshot.Color2D, x: u32, y: u32, col: bloodshot.Rgba2D, alpha: f32) {
+    if x >= c.w || y >= c.h || alpha <= 0.001f32 { return }
+    let a = ui.clamp01(alpha)
+    let dst = c.get(x, y)
+    c.set(x, y, bloodshot.Rgba2D {
+        r: lerpf(dst.r, col.r, a)
+        g: lerpf(dst.g, col.g, a)
+        b: lerpf(dst.b, col.b, a)
+        a: 1.0f32
+    })
+}
+
+priv fn fill_rect(mut c: bloodshot.Color2D, x0: u32, y0: u32, w: u32, h: u32, col: bloodshot.Rgba2D) {
+    let x1 = std.num.min<u32>(c.w, x0 + w)
+    let y1 = std.num.min<u32>(c.h, y0 + h)
+    for y in y0..y1 {
+        for x in x0..x1 { c.set(x, y, col) }
+    }
+}
+
+/// Smooth anti-aliased rounded capsule segment from (x0,y0) to (x1,y1) of half-width `rad` in pixels.
+priv fn draw_seg_aa(
+    mut c: bloodshot.Color2D, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32, col: bloodshot.Rgba2D,
+) {
+    let pad = rad + 2.0f32
+    let min_x = std.num.max<f32>(0.0f32, std.f32.floor(std.num.min<f32>(x0, x1) - pad)).to_u32()
+    let max_x = std.num.min<f32>((c.w - 1u32).to_f32(), std.f32.ceil(std.num.max<f32>(x0, x1) + pad)).to_u32()
+    let min_y = std.num.max<f32>(0.0f32, std.f32.floor(std.num.min<f32>(y0, y1) - pad)).to_u32()
+    let max_y = std.num.min<f32>((c.h - 1u32).to_f32(), std.f32.ceil(std.num.max<f32>(y0, y1) + pad)).to_u32()
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let l2 = dx * dx + dy * dy
+    for y in min_y..(max_y + 1u32) {
+        let py = y.to_f32() + 0.5f32
+        for x in min_x..(max_x + 1u32) {
+            let px = x.to_f32() + 0.5f32
+            let t = if l2 > 1.0e-6f32 { ui.clamp01(((px - x0) * dx + (py - y0) * dy) / l2) } else { 0.0f32 }
+            let qx = px - (x0 + t * dx)
+            let qy = py - (y0 + t * dy)
+            let dist = std.f32.sqrt(qx * qx + qy * qy)
+            let a = 1.0f32 - smoothstep(rad - 0.85f32, rad + 0.85f32, dist)
+            if a > 0.002f32 { blend_px(mut c, x, y, col, a) }
+        }
+    }
+}
+
+/// Smooth anti-aliased polyline in normalized glyph coordinates [0..1] x [0..1].
+priv fn stroke_poly(
+    mut c: bloodshot.Color2D, gx: f32, gy: f32, gw: f32, gh: f32, rad: f32,
+    col: bloodshot.Rgba2D, pts: [f32],
+) {
+    let n = pts.len / 2
+    if n < 2 { return }
+    for i in 0..(n - 1) {
+        let x0 = gx + pts[i * 2] * gw
+        let y0 = gy + pts[i * 2 + 1] * gh
+        let x1 = gx + pts[(i + 1) * 2] * gw
+        let y1 = gy + pts[(i + 1) * 2 + 1] * gh
+        draw_seg_aa(mut c, x0, y0, x1, y1, rad, col)
+    }
+}
+
+/// Clean geometric sans-serif stroke vector glyphs (crisp, non-pixelated vinyl & neon lettering!).
+priv fn draw_vec_char(
+    mut c: bloodshot.Color2D, ch: u8, x: f32, y: f32, w: f32, h: f32, rad: f32, col: bloodshot.Rgba2D,
+) {
+    match ch {
+        65u8 => { // A
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.05, 1.0, 0.5, 0.0, 0.95, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.22, 0.66, 0.78, 0.66])
+        }
+        66u8 => { // B
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.1, 1.0, 0.1, 0.0, 0.68, 0.0, 0.88, 0.12, 0.88, 0.36, 0.68, 0.48, 0.1, 0.48])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.68, 0.48, 0.92, 0.62, 0.92, 0.86, 0.70, 1.0, 0.1, 1.0])
+        }
+        67u8 => { // C
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.90, 0.18, 0.68, 0.0, 0.32, 0.0, 0.10, 0.20, 0.10, 0.80, 0.32, 1.0, 0.68, 1.0, 0.90, 0.82])
+        }
+        68u8 => { // D
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.1, 1.0, 0.1, 0.0, 0.62, 0.0, 0.90, 0.22, 0.90, 0.78, 0.62, 1.0, 0.1, 1.0])
+        }
+        69u8 => { // E
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.88, 0.0, 0.12, 0.0, 0.12, 1.0, 0.88, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 0.48, 0.76, 0.48])
+        }
+        70u8 => { // F
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.88, 0.0, 0.12, 0.0, 0.12, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 0.48, 0.76, 0.48])
+        }
+        71u8 => { // G
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.88, 0.18, 0.66, 0.0, 0.32, 0.0, 0.10, 0.22, 0.10, 0.78, 0.32, 1.0, 0.74, 1.0, 0.90, 0.80, 0.90, 0.54, 0.54, 0.54])
+        }
+        72u8 => { // H
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 0.0, 0.12, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.88, 0.0, 0.88, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 0.48, 0.88, 0.48])
+        }
+        73u8 => { // I
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.5, 0.0, 0.5, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.24, 0.0, 0.76, 0.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.24, 1.0, 0.76, 1.0])
+        }
+        75u8 => { // K
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 0.0, 0.12, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.88, 0.0, 0.14, 0.52, 0.90, 1.0])
+        }
+        76u8 => { // L
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.14, 0.0, 0.14, 1.0, 0.88, 1.0])
+        }
+        77u8 => { // M
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.06, 1.0, 0.06, 0.0, 0.50, 0.62, 0.94, 0.0, 0.94, 1.0])
+        }
+        78u8 => { // N
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.10, 1.0, 0.10, 0.0, 0.90, 1.0, 0.90, 0.0])
+        }
+        79u8 => { // O
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.32, 0.0, 0.68, 0.0, 0.92, 0.22, 0.92, 0.78, 0.68, 1.0, 0.32, 1.0, 0.08, 0.78, 0.08, 0.22, 0.32, 0.0])
+        }
+        80u8 => { // P
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 1.0, 0.12, 0.0, 0.68, 0.0, 0.90, 0.14, 0.90, 0.40, 0.68, 0.54, 0.12, 0.54])
+        }
+        82u8 => { // R
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 1.0, 0.12, 0.0, 0.68, 0.0, 0.90, 0.14, 0.90, 0.38, 0.68, 0.52, 0.12, 0.52])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.56, 0.52, 0.92, 1.0])
+        }
+        83u8 => { // S
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.88, 0.16, 0.68, 0.0, 0.30, 0.0, 0.10, 0.16, 0.10, 0.34, 0.30, 0.46, 0.70, 0.54, 0.90, 0.68, 0.90, 0.84, 0.70, 1.0, 0.30, 1.0, 0.10, 0.84])
+        }
+        84u8 => { // T
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.06, 0.0, 0.94, 0.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.50, 0.0, 0.50, 1.0])
+        }
+        85u8 => { // U
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.10, 0.0, 0.10, 0.76, 0.32, 1.0, 0.68, 1.0, 0.90, 0.76, 0.90, 0.0])
+        }
+        86u8 => { // V
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.08, 0.0, 0.50, 1.0, 0.92, 0.0])
+        }
+        89u8 => { // Y
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.08, 0.0, 0.50, 0.48, 0.92, 0.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.50, 0.48, 0.50, 1.0])
+        }
+        90u8 => { // Z
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.10, 0.0, 0.90, 0.0, 0.10, 1.0, 0.90, 1.0])
+        }
+        48u8 => { // 0
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.32, 0.0, 0.68, 0.0, 0.90, 0.22, 0.90, 0.78, 0.68, 1.0, 0.32, 1.0, 0.10, 0.78, 0.10, 0.22, 0.32, 0.0])
+        }
+        49u8 => { // 1
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.24, 0.22, 0.54, 0.0, 0.54, 1.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.22, 1.0, 0.84, 1.0])
+        }
+        50u8 => { // 2
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.12, 0.22, 0.32, 0.0, 0.70, 0.0, 0.90, 0.18, 0.90, 0.38, 0.10, 1.0, 0.92, 1.0])
+        }
+        52u8 => { // 4
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.74, 1.0, 0.74, 0.0, 0.10, 0.66, 0.92, 0.66])
+        }
+        53u8 => { // 5
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.88, 0.0, 0.16, 0.0, 0.12, 0.44, 0.68, 0.44, 0.90, 0.62, 0.90, 0.82, 0.68, 1.0, 0.24, 1.0, 0.10, 0.84])
+        }
+        56u8 => { // 8
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.32, 0.0, 0.68, 0.0, 0.86, 0.18, 0.86, 0.34, 0.68, 0.48, 0.32, 0.48, 0.14, 0.34, 0.14, 0.18, 0.32, 0.0])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.32, 0.48, 0.10, 0.66, 0.10, 0.84, 0.32, 1.0, 0.68, 1.0, 0.90, 0.84, 0.90, 0.66, 0.68, 0.48])
+        }
+        57u8 => { // 9
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.16, 0.88, 0.36, 1.0, 0.70, 1.0, 0.90, 0.76, 0.90, 0.20, 0.68, 0.0, 0.30, 0.0, 0.10, 0.20, 0.10, 0.38, 0.30, 0.54, 0.88, 0.54])
+        }
+        36u8 => { // $
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.86, 0.20, 0.66, 0.08, 0.32, 0.08, 0.14, 0.22, 0.14, 0.38, 0.86, 0.60, 0.86, 0.78, 0.66, 0.92, 0.32, 0.92, 0.14, 0.78])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.50, 0.0, 0.50, 1.0])
+        }
+        43u8 => { // +
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.15, 0.50, 0.85, 0.50])
+            stroke_poly(mut c, x, y, w, h, rad, col, [0.50, 0.18, 0.50, 0.82])
+        }
+        42u8 => { // * (clean bullet dot)
+            draw_seg_aa(mut c, x + w * 0.5, y + h * 0.5, x + w * 0.5, y + h * 0.5, rad * 1.45, col)
+        }
+        _ => ()
+    }
+}
+
+priv fn draw_vec_centered(
+    mut c: bloodshot.Color2D, text: str, y: f32, cw: f32, ch: f32, gap: f32, rad: f32,
+    col: bloodshot.Rgba2D,
+) {
+    let n = text.len()
+    if n == 0 { return }
+    let total = n.to_f32() * (cw + gap) - gap
+    let x0 = (c.w.to_f32() - total) * 0.5f32
+    for i in 0u64..n {
+        draw_vec_char(mut c, text.byte(i), x0 + i.to_f32() * (cw + gap), y, cw, ch, rad, col)
+    }
+}
+
+// ── Procedural Textures (Smooth Signage, Tiles, Packaging, Night HDR Sky) ────
+
+/// Backlit Argentine "SUPERMERCADO" lightbox marquee with smooth vinyl typography & tube banding.
+priv fn make_marquee_maps(mut g: bloodshot.Geometry3D) -> (bloodshot.Map3D, bloodshot.Map3D) fails { bloodshot.Error } {
+    let w = 1024u32
+    let h = 256u32
+    let c = bloodshot.Color2D.fill(w, h, rgba_srgb(172u8, 16u8, 16u8))
+    let gold = rgba_srgb(248u8, 198u8, 42u8)
+    let dark_red = rgba_srgb(96u8, 10u8, 12u8)
+    let warm_white = rgba_srgb(255u8, 248u8, 232u8)
+    let deep_navy = rgba_srgb(16u8, 26u8, 60u8)
+
+    fill_rect(mut c, 0u32, 0u32, w, 12u32, dark_red)
+    fill_rect(mut c, 0u32, h - 12u32, w, 12u32, dark_red)
+    fill_rect(mut c, 12u32, 12u32, w - 24u32, 6u32, gold)
+    fill_rect(mut c, 12u32, h - 18u32, w - 24u32, 6u32, gold)
+    fill_rect(mut c, 12u32, 12u32, 6u32, h - 24u32, gold)
+    fill_rect(mut c, w - 18u32, 12u32, 6u32, h - 24u32, gold)
+    fill_rect(mut c, 22u32, 174u32, w - 44u32, 56u32, deep_navy)
+    fill_rect(mut c, 22u32, 170u32, w - 44u32, 5u32, gold)
+
+    // Left & right Chinese lucky lantern medallions
+    for side in 0u32..2u32 {
+        let bx = if side == 0u32 { 34u32 } else { w - 102u32 }
+        fill_rect(mut c, bx, 34u32, 68u32, 122u32, dark_red)
+        fill_rect(mut c, bx + 4u32, 38u32, 60u32, 4u32, gold)
+        fill_rect(mut c, bx + 4u32, 148u32, 60u32, 4u32, gold)
+        fill_rect(mut c, bx + 4u32, 38u32, 4u32, 114u32, gold)
+        fill_rect(mut c, bx + 60u32, 38u32, 4u32, 114u32, gold)
+        let cx = bx.to_f32() + 34.0f32
+        draw_seg_aa(mut c, cx, 72.0f32, cx, 112.0f32, 19.0f32, rgba_srgb(245u8, 66u8, 22u8))
+        draw_seg_aa(mut c, cx - 10.0f32, 54.0f32, cx + 10.0f32, 54.0f32, 4.5f32, gold)
+        draw_seg_aa(mut c, cx - 10.0f32, 130.0f32, cx + 10.0f32, 130.0f32, 4.5f32, gold)
+        draw_seg_aa(mut c, cx, 42.0f32, cx, 54.0f32, 2.2f32, gold)
+        draw_seg_aa(mut c, cx, 130.0f32, cx, 144.0f32, 2.2f32, gold)
+    }
+
+    // Smooth anti-aliased bold "SUPERMERCADO" with drop shadow!
+    draw_vec_centered(mut c, "SUPERMERCADO", 46.0f32, 48.0f32, 102.0f32, 14.0f32, 7.5f32, rgba_srgb(68u8, 8u8, 8u8))
+    draw_vec_centered(mut c, "SUPERMERCADO", 41.0f32, 48.0f32, 102.0f32, 14.0f32, 7.5f32, warm_white)
+    draw_vec_centered(mut c, "AUTOSERVICIO * BEBIDAS * ALMACEN", 186.0f32, 19.0f32, 32.0f32, 8.0f32, 2.8f32, gold)
+
+    let grime = bloodshot.fbm_tile(w, h, 8u32, 4u32, 91u32)
+    let em = bloodshot.Color2D.zeros(w, h)
+    for y in 0u32..h {
+        let vf = y.to_f32() / h.to_f32()
+        let t1 = std.f32.exp(-((vf - 0.25f32) * 8.5f32) * ((vf - 0.25f32) * 8.5f32))
+        let t2 = std.f32.exp(-((vf - 0.54f32) * 8.5f32) * ((vf - 0.54f32) * 8.5f32))
+        let t3 = std.f32.exp(-((vf - 0.82f32) * 8.5f32) * ((vf - 0.82f32) * 8.5f32))
+        let tube = 0.65f32 + 0.35f32 * std.num.max<f32>(t1, std.num.max<f32>(t2, t3))
+        let edge_y = smoothstep(0.0f32, 0.08f32, vf) * smoothstep(0.0f32, 0.08f32, 1.0f32 - vf)
+        for x in 0u32..w {
+            let uf = x.to_f32() / w.to_f32()
+            let edge_x = smoothstep(0.0f32, 0.04f32, uf) * smoothstep(0.0f32, 0.04f32, 1.0f32 - uf)
+            let g_val = 0.82f32 + 0.22f32 * grime.get(x, y)
+            let px = c.get(x, y)
+            let boost = tube * (0.55f32 + 0.45f32 * edge_x * edge_y) * g_val
+            c.set(x, y, rgba_lin(px.r * g_val, px.g * g_val, px.b * g_val))
+            em.set(x, y, rgba_lin(px.r * boost * 3.4f32, px.g * boost * 3.0f32, px.b * boost * 2.6f32))
+        }
+    }
+    let alb = bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+    let emm = bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..em.upload_hdr16(mut g)? }
+    (alb, emm)
+}
+
+/// Smooth glowing red/cyan neon "ABIERTO" window sign.
+priv fn make_abierto_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 256u32
+    let h = 96u32
+    let c = bloodshot.Color2D.fill(w, h, rgba_lin(0.012f32, 0.014f32, 0.020f32))
+    let cyan_glow = rgba_lin(0.50f32, 2.7f32, 3.8f32)
+    let red_glow = rgba_lin(5.4f32, 0.26f32, 0.16f32)
+    draw_seg_aa(mut c, 12.0, 12.0, 244.0, 12.0, 2.2, cyan_glow)
+    draw_seg_aa(mut c, 12.0, 84.0, 244.0, 84.0, 2.2, cyan_glow)
+    draw_seg_aa(mut c, 12.0, 12.0, 12.0, 84.0, 2.2, cyan_glow)
+    draw_seg_aa(mut c, 244.0, 12.0, 244.0, 84.0, 2.2, cyan_glow)
+    draw_vec_centered(mut c, "ABIERTO", 24.0f32, 24.0f32, 48.0f32, 6.0f32, 3.4f32, red_glow)
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_hdr16(mut g)? }
+}
+
+/// Interior back-wall illuminated header banner ("ALMACEN * BEBIDAS * FIAMBRERIA").
+priv fn make_back_banner_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 512u32
+    let h = 96u32
+    let c = bloodshot.Color2D.fill(w, h, rgba_srgb(184u8, 22u8, 22u8))
+    fill_rect(mut c, 0u32, 0u32, w, 6u32, rgba_srgb(245u8, 198u8, 42u8))
+    fill_rect(mut c, 0u32, h - 6u32, w, 6u32, rgba_srgb(245u8, 198u8, 42u8))
+    draw_vec_centered(mut c, "ALMACEN * BEBIDAS * FIAMBRERIA", 26.0f32, 11.5f32, 42.0f32, 4.0f32, 2.2f32, rgba_srgb(254u8, 250u8, 240u8))
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+/// Classic yellow Argentine supermarket offer poster ("OFERTA / YERBA 1KG / $2990").
+priv fn make_offer_poster(mut g: bloodshot.Geometry3D, l1: str, l2: str, l3: str) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 256u32
+    let h = 320u32
+    let c = bloodshot.Color2D.fill(w, h, rgba_srgb(244u8, 210u8, 34u8))
+    let red = rgba_srgb(206u8, 22u8, 20u8)
+    let blk = rgba_srgb(22u8, 22u8, 24u8)
+    let wht = rgba_srgb(252u8, 248u8, 238u8)
+    fill_rect(mut c, 8u32, 8u32, w - 16u32, 72u32, red)
+    draw_vec_centered(mut c, l1, 22.0f32, 28.0f32, 44.0f32, 6.0f32, 4.2f32, wht)
+    draw_vec_centered(mut c, l2, 114.0f32, 20.0f32, 46.0f32, 5.0f32, 3.6f32, blk)
+    draw_vec_centered(mut c, l3, 204.0f32, 32.0f32, 68.0f32, 6.0f32, 5.2f32, red)
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+/// Sidewalk A-frame chalkboard ("OFERTAS / CERVEZA / BIEN FRIA / FERNET").
+priv fn make_chalkboard_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 256u32
+    let h = 320u32
+    let n = bloodshot.fbm_tile(w, h, 10u32, 4u32, 404u32)
+    let c = bloodshot.Color2D.zeros(w, h)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let f = 0.016f32 + 0.014f32 * n.get(x, y)
+            c.set(x, y, rgba_lin(f, f * 1.05f32, f * 1.02f32))
+        }
+    }
+    let chalk = rgba_srgb(226u8, 222u8, 208u8)
+    let yel = rgba_srgb(236u8, 204u8, 92u8)
+    draw_seg_aa(mut c, 14.0, 14.0, 242.0, 14.0, 1.8, chalk)
+    draw_seg_aa(mut c, 14.0, 306.0, 242.0, 306.0, 1.8, chalk)
+    draw_vec_centered(mut c, "OFERTAS", 38.0f32, 22.0f32, 38.0f32, 6.0f32, 3.0f32, yel)
+    draw_vec_centered(mut c, "CERVEZA", 112.0f32, 22.0f32, 38.0f32, 6.0f32, 2.8f32, chalk)
+    draw_vec_centered(mut c, "BIEN FRIA", 174.0f32, 18.0f32, 32.0f32, 5.0f32, 2.4f32, chalk)
+    draw_vec_centered(mut c, "FERNET", 236.0f32, 24.0f32, 40.0f32, 6.0f32, 3.0f32, yel)
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+/// POS register screen texture (glowing Argentine checkout UI).
+priv fn make_pos_screen_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 128u32
+    let h = 96u32
+    let c = bloodshot.Color2D.fill(w, h, rgba_lin(0.04f32, 0.14f32, 0.24f32))
+    fill_rect(mut c, 4u32, 4u32, w - 8u32, 14u32, rgba_lin(0.12f32, 0.45f32, 0.68f32))
+    fill_rect(mut c, 6u32, 24u32, 72u32, 42u32, rgba_lin(0.02f32, 0.06f32, 0.10f32))
+    fill_rect(mut c, 82u32, 24u32, 40u32, 19u32, rgba_lin(0.15f32, 0.85f32, 0.35f32))
+    fill_rect(mut c, 82u32, 47u32, 40u32, 19u32, rgba_lin(0.88f32, 0.54f32, 0.12f32))
+    fill_rect(mut c, 6u32, 70u32, w - 12u32, 20u32, rgba_lin(0.08f32, 0.28f32, 0.16f32))
+    draw_vec_centered(mut c, "$14850", 74.0f32, 11.0f32, 12.0f32, 3.0f32, 1.2f32, rgba_lin(0.6f32, 2.3f32, 0.9f32))
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_hdr16(mut g)? }
+}
+
+/// Authentic Buenos Aires baldosa sidewalk tile (albedo + normal + roughness + generous rain puddles!).
+priv fn make_sidewalk_maps(mut g: bloodshot.Geometry3D) -> (bloodshot.Map3D, bloodshot.Map3D, bloodshot.Map3D, bloodshot.Map3D) fails { bloodshot.Error } {
+    let n = 256u32
+    let fbm = bloodshot.fbm_tile(n, n, 6u32, 5u32, 101u32)
+    let puddle_f = bloodshot.fbm_tile(n, n, 2u32, 4u32, 777u32)
+    let grit = bloodshot.fbm_tile(n, n, 24u32, 3u32, 202u32)
+    let alb = bloodshot.Color2D.zeros(n, n)
+    let rgh = bloodshot.Field2D.zeros(n, n)
+    let wet = bloodshot.Field2D.zeros(n, n)
+    let hgt = bloodshot.Field2D.zeros(n, n)
+    for y in 0u32..n {
+        for x in 0u32..n {
+            let tx = (x * 4u32) % n
+            let ty = (y * 4u32) % n
+            let grout = tx < 6u32 || tx > n - 6u32 || ty < 6u32 || ty > n - 6u32
+            let rib = ((tx / 18u32) % 2u32) == 0u32
+            let n1 = fbm.get(x, y)
+            let g1 = grit.get(x, y)
+            let p1 = puddle_f.get(x, y)
+            let base = if grout { 0.038f32 } else { 0.135f32 + 0.055f32 * n1 + 0.020f32 * g1 }
+            alb.set(x, y, rgba_lin(base * 0.98f32, base * 0.96f32, base * 0.93f32))
+            let h_val = if grout { 0.0f32 } else if rib { 0.70f32 + 0.10f32 * g1 } else { 0.56f32 + 0.10f32 * g1 }
+            hgt.set(x, y, h_val)
+            // Rich, cinematic wet sidewalk puddles that clearly mirror the crimson marquee!
+            let p_mask = smoothstep(0.38f32, 0.52f32, p1)
+            wet.set(x, y, if grout { std.num.max<f32>(0.72f32, p_mask) } else { p_mask })
+            rgh.set(x, y, if grout { 0.85f32 } else { lerpf(0.55f32, 0.22f32, p_mask) })
+        }
+    }
+    let norm = hgt.to_normal(1.0f32, bloodshot.Wrap2D.Repeat)
+    (alb.upload_srgb(mut g)?, norm.upload_normal16(mut g)?, rgh.upload_linear(mut g)?, wet.upload_linear(mut g)?)
+}
+
+/// Authentic Argentine interior "mosaico granítico" (speckled terrazzo tiles + grout + soft satin wax).
+priv fn make_terrazzo_maps(mut g: bloodshot.Geometry3D) -> (bloodshot.Map3D, bloodshot.Map3D, bloodshot.Map3D) fails { bloodshot.Error } {
+    let n = 256u32
+    let fbm = bloodshot.fbm_tile(n, n, 8u32, 4u32, 303u32)
+    let (_, w_edge) = bloodshot.worley_tile(n, n, 26u32, 26u32, 505u32)
+    let (w_f1, _) = bloodshot.worley_tile(n, n, 42u32, 42u32, 606u32)
+    let alb = bloodshot.Color2D.zeros(n, n)
+    let rgh = bloodshot.Field2D.zeros(n, n)
+    let hgt = bloodshot.Field2D.zeros(n, n)
+    for y in 0u32..n {
+        for x in 0u32..n {
+            let tx = (x * 4u32) % n
+            let ty = (y * 4u32) % n
+            let grout = tx < 4u32 || tx > n - 4u32 || ty < 4u32 || ty > n - 4u32
+            let chip_dark = smoothstep(0.24f32, 0.16f32, w_f1.get(x, y))
+            let chip_light = smoothstep(0.10f32, 0.04f32, w_edge.get(x, y))
+            let scuff = fbm.get(x, y)
+            if grout {
+                alb.set(x, y, rgba_lin(0.075f32, 0.078f32, 0.082f32))
+                rgh.set(x, y, 0.88f32)
+                hgt.set(x, y, 0.0f32)
+            } else {
+                let b = 0.30f32 + 0.055f32 * scuff - 0.13f32 * chip_dark + 0.11f32 * chip_light
+                alb.set(x, y, rgba_lin(b * 1.02f32, b * 0.99f32, b * 0.94f32))
+                // Satin roughness (0.34..0.46) avoids grazing specular fireflies while keeping rich reflections!
+                rgh.set(x, y, 0.34f32 + 0.12f32 * scuff)
+                hgt.set(x, y, 0.85f32 - 0.03f32 * chip_dark)
+            }
+        }
+    }
+    let norm = hgt.to_normal(0.75f32, bloodshot.Wrap2D.Repeat)
+    (alb.upload_srgb(mut g)?, norm.upload_normal16(mut g)?, rgh.upload_linear(mut g)?)
+}
+
+/// Product packaging texture: Yerba Mate (deep green, cream panel, red stripe, smooth "YERBA MATE").
+priv fn make_yerba_map(mut g: bloodshot.Geometry3D, variant: u32) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 128u32
+    let h = 128u32
+    let bg = if variant == 0u32 { rgba_srgb(22u8, 108u8, 48u8) }
+             else if variant == 1u32 { rgba_srgb(186u8, 30u8, 26u8) }
+             else { rgba_srgb(224u8, 172u8, 28u8) }
+    let accent = if variant == 0u32 { rgba_srgb(204u8, 28u8, 24u8) }
+                 else if variant == 1u32 { rgba_srgb(242u8, 202u8, 40u8) }
+                 else { rgba_srgb(20u8, 104u8, 46u8) }
+    let cream = rgba_srgb(244u8, 238u8, 216u8)
+    let c = bloodshot.Color2D.fill(w, h, bg)
+    fill_rect(mut c, 0u32, 20u32, w, 14u32, accent)
+    fill_rect(mut c, 12u32, 40u32, w - 24u32, 54u32, cream)
+    draw_vec_centered(mut c, "YERBA", 48.0f32, 13.0f32, 20.0f32, 3.5f32, 2.0f32, bg)
+    draw_vec_centered(mut c, "MATE", 74.0f32, 11.0f32, 14.0f32, 3.5f32, 1.6f32, accent)
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+/// Product label texture: Fernet (black/gold crest), Cola (red/white wave), or Quilmes-style Cerveza.
+priv fn make_bottle_label(mut g: bloodshot.Geometry3D, kind: u32) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 128u32
+    let h = 128u32
+    let c = if kind == 0u32 {
+        let m = bloodshot.Color2D.fill(w, h, rgba_srgb(16u8, 13u8, 10u8))
+        fill_rect(mut m, 16u32, 36u32, 96u32, 60u32, rgba_srgb(232u8, 214u8, 166u8))
+        fill_rect(mut m, 20u32, 40u32, 88u32, 52u32, rgba_srgb(22u8, 18u8, 16u8))
+        fill_rect(mut m, 26u32, 46u32, 76u32, 7u32, rgba_srgb(218u8, 174u8, 52u8))
+        draw_vec_centered(mut m, "FERNET", 60.0f32, 10.5f32, 20.0f32, 2.5f32, 1.5f32, rgba_srgb(244u8, 212u8, 104u8))
+        m
+    } else if kind == 1u32 {
+        let m = bloodshot.Color2D.fill(w, h, rgba_srgb(26u8, 10u8, 7u8))
+        fill_rect(mut m, 0u32, 42u32, w, 42u32, rgba_srgb(212u8, 18u8, 22u8))
+        fill_rect(mut m, 0u32, 59u32, w, 7u32, rgba_srgb(252u8, 248u8, 244u8))
+        m
+    } else {
+        let m = bloodshot.Color2D.fill(w, h, rgba_srgb(242u8, 245u8, 250u8))
+        fill_rect(mut m, 0u32, 0u32, w, 34u32, rgba_srgb(42u8, 142u8, 218u8))
+        fill_rect(mut m, 0u32, 94u32, w, 34u32, rgba_srgb(42u8, 142u8, 218u8))
+        fill_rect(mut m, 0u32, 34u32, w, 6u32, rgba_srgb(228u8, 182u8, 42u8))
+        fill_rect(mut m, 0u32, 88u32, w, 6u32, rgba_srgb(228u8, 182u8, 42u8))
+        draw_vec_centered(mut m, "BIRRA", 53.0f32, 13.0f32, 20.0f32, 3.0f32, 2.0f32, rgba_srgb(22u8, 82u8, 156u8))
+        m
+    }
+    bloodshot.Map3D { wrap_u: .Repeat, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+/// Procedural Buenos Aires midnight sky HDR environment (deep indigo zenith + muted city sodium horizon).
+priv fn make_night_sky_hdr(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 256u32
+    let h = 128u32
+    let c = bloodshot.Color2D.zeros(w, h)
+    for y in 0u32..h {
+        let v_frac = y.to_f32() / h.to_f32()
+        let elev = (0.5f32 - v_frac) * 2.0f32
+        for x in 0u32..w {
+            let u_frac = x.to_f32() / w.to_f32()
+            let az = u_frac * std.f32.TAU
+            if elev >= 0.0f32 {
+                let h_band = std.f32.exp(-elev * 5.8f32)
+                let city_glow = 0.65f32 + 0.35f32 * std.f32.cos(az - 1.1f32)
+                let r = 0.008f32 + 0.055f32 * h_band * city_glow
+                let gr = 0.014f32 + 0.042f32 * h_band * city_glow
+                let b = 0.038f32 + 0.045f32 * h_band
+                c.set(x, y, rgba_lin(r, gr, b))
+            } else {
+                c.set(x, y, rgba_lin(0.006f32, 0.007f32, 0.010f32))
+            }
+        }
+    }
+    c.upload_env_hdr(mut g)?
+}
+
+/// Hanging supermarket aisle sign ("BEBIDAS * VINOS").
+priv fn make_aisle_sign_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 256u32
+    let h = 64u32
+    let c = bloodshot.Color2D.fill(w, h, rgba_srgb(186u8, 22u8, 22u8))
+    fill_rect(mut c, 4u32, 4u32, w - 8u32, 4u32, rgba_srgb(246u8, 200u8, 42u8))
+    fill_rect(mut c, 4u32, h - 8u32, w - 8u32, 4u32, rgba_srgb(246u8, 200u8, 42u8))
+    draw_vec_centered(mut c, "BEBIDAS * VINOS", 17.0f32, 11.0f32, 28.0f32, 4.0f32, 2.0f32, rgba_srgb(254u8, 250u8, 240u8))
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..c.upload_srgb(mut g)? }
+}
+
+// ── Sculpted Anatomical 3D Geometry Builders ─────────────────────────────────
+
+/// Sculpted anatomical male head + natural neck (SDF smooth-union, origin at neck base Y=0).
+priv fn build_head_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        // Natural athletic neck column
+        .Capsule { a: v(0.0, -0.02, -0.010), b: v(0.0, 0.085, -0.004), radius: 0.056 }
+        // Cranium
+        .Sphere { center: v(0.0, 0.175, -0.014), radius: 0.094 }
+        .SmoothUnion { k: 0.032 }
+        // Tapered face & jawline
+        .Capsule { a: v(0.0, 0.112, 0.016), b: v(0.0, 0.178, 0.010), radius: 0.070 }
+        .SmoothUnion { k: 0.032 }
+        // Chin
+        .Sphere { center: v(0.0, 0.082, 0.044), radius: 0.032 }
+        .SmoothUnion { k: 0.026 }
+        // Brow ridge
+        .Capsule { a: v(-0.040, 0.182, 0.068), b: v(0.040, 0.182, 0.068), radius: 0.018 }
+        .SmoothUnion { k: 0.014 }
+        // Nose
+        .Capsule { a: v(0.0, 0.172, 0.078), b: v(0.0, 0.134, 0.102), radius: 0.012 }
+        .SmoothUnion { k: 0.012 }
+        // Left & right ears
+        .Sphere { center: v(-0.090, 0.155, -0.010), radius: 0.019 }
+        .SmoothUnion { k: 0.008 }
+        .Sphere { center: v(0.090, 0.155, -0.010), radius: 0.019 }
+        .SmoothUnion { k: 0.008 }
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.13, -0.04, -0.13), max: v(0.13, 0.29, 0.13)
+        nx: 34u32, ny: 42u32, nz: 34u32
+    })?
+}
+
+/// Fitted naturalistic short dark hair tapering cleanly down the back of the skull to the nape.
+priv fn build_hair_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        // Main cranial hair cap
+        .Sphere { center: v(0.0, 0.184, -0.016), radius: 0.097 }
+        // Slightly textured top crown
+        .Capsule { a: v(-0.030, 0.212, 0.012), b: v(0.032, 0.208, 0.018), radius: 0.064 }
+        .SmoothUnion { k: 0.028 }
+        // Natural tapered back-of-head hair descending smoothly to the nape (no abrupt beanie cut!)
+        .Capsule { a: v(0.0, 0.088, -0.066), b: v(0.0, 0.180, -0.046), radius: 0.056 }
+        .SmoothUnion { k: 0.026 }
+        .Capsule { a: v(-0.036, 0.115, -0.052), b: v(0.036, 0.115, -0.052), radius: 0.042 }
+        .SmoothUnion { k: 0.024 }
+        // Carve face opening cleanly
+        .Sphere { center: v(0.0, 0.132, 0.088), radius: 0.104 }
+        .SmoothSubtract { k: 0.016 }
+        // Angled lower hairline cut (sloping down at back so ears stay free and nape looks tapered!)
+        .Plane { point: v(0.0, 0.072, -0.045), normal: v(0.0, -0.92, -0.39) }
+        .SmoothIntersect { k: 0.012 }
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.12, 0.05, -0.14), max: v(0.12, 0.30, 0.12)
+        nx: 34u32, ny: 36u32, nz: 34u32
+    })?
+}
+
+/// Smooth, continuously draped urban bomber jacket torso (zero horizontal bulges or waist pinches!).
+priv fn build_jacket_torso() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        // Single continuous vertical spine/chest/abdomen block with smooth generous bevels
+        .Box { center: v(0.0, 0.285, 0.0), half: v(0.132, 0.225, 0.068), radius: 0.056 }
+        // Slightly fuller upper ribcage / back smoothly blended in
+        .Box { center: v(0.0, 0.395, -0.004), half: v(0.150, 0.115, 0.072), radius: 0.058 }
+        .SmoothUnion { k: 0.075 }
+        // Natural sloping trapezius from neck to shoulder caps
+        .Capsule { a: v(0.0, 0.545, -0.008), b: v(-0.176, 0.475, -0.010), radius: 0.068 }
+        .SmoothUnion { k: 0.062 }
+        .Capsule { a: v(0.0, 0.545, -0.008), b: v(0.176, 0.475, -0.010), radius: 0.068 }
+        .SmoothUnion { k: 0.062 }
+        // Jacket stand collar
+        .Cylinder { a: v(0.0, 0.535, -0.008), b: v(0.0, 0.618, -0.008), radius: 0.084 }
+        .SmoothUnion { k: 0.022 }
+        // Hollow collar opening
+        .Cylinder { a: v(0.0, 0.52, 0.002), b: v(0.0, 0.66, 0.002), radius: 0.064 }
+        .Subtract
+        // Front collar V-opening
+        .Box { center: v(0.0, 0.585, 0.072), half: v(0.036, 0.058, 0.050), radius: 0.01 }
+        .Subtract
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.27, -0.02, -0.17), max: v(0.27, 0.66, 0.17)
+        nx: 46u32, ny: 54u32, nz: 34u32
+    })?
+}
+
+/// Clean knit crew-neck / sweater collar peeking organically above Martín's bomber jacket neckline.
+priv fn build_hoodie_drape() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        .Torus { center: v(0.0, 0.592, -0.006), axis: v(0.0, 1.0, 0.0), major: 0.072, minor: 0.022 }
+        .Cylinder { a: v(0.0, 0.50, 0.0), b: v(0.0, 0.70, 0.0), radius: 0.056 }
+        .Subtract
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.11, 0.54, -0.11), max: v(0.11, 0.64, 0.11)
+        nx: 24u32, ny: 16u32, nz: 24u32
+    })?
+}
+
+/// Sculpted tapered organic limb (origin at top joint Y=0, extends down along -Y to -length).
+priv fn build_limb_mesh(r_top: f32, r_mid: f32, r_bot: f32, length: f32) -> bloodshot.Mesh3D {
+    let path = [
+        p3(0.0, -length - r_bot * 0.42)
+        p3(r_bot * 0.72, -length - r_bot * 0.20)
+        p3(r_bot, -length)
+        p3(r_bot * 1.02, -length * 0.84)
+        p3(r_mid, -length * 0.48)
+        p3(r_top * 0.96, -length * 0.14)
+        p3(r_top, 0.0)
+        p3(r_top * 0.78, r_top * 0.42)
+        p3(0.0, r_top * 0.62)
+    ]
+    bloodshot.Mesh3D.lathe(path, 28)
+}
+
+/// Sleek sculpted human hand with smooth wrist taper (origin at wrist Y=0).
+priv fn build_hand_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        // Tapered wrist bridge
+        .Capsule { a: v(0.0, 0.015, 0.0), b: v(0.0, -0.045, 0.0), radius: 0.024 }
+        // Organic curved palm
+        .Box { center: v(0.0, -0.055, 0.002), half: v(0.026, 0.036, 0.010), radius: 0.012 }
+        .SmoothUnion { k: 0.018 }
+        // Naturally curled fingers
+        .Capsule { a: v(-0.016, -0.088, 0.004), b: v(-0.015, -0.142, 0.018), radius: 0.009 }
+        .SmoothUnion { k: 0.012 }
+        .Capsule { a: v(0.002, -0.090, 0.005), b: v(0.002, -0.148, 0.020), radius: 0.009 }
+        .SmoothUnion { k: 0.012 }
+        .Capsule { a: v(0.018, -0.086, 0.004), b: v(0.017, -0.136, 0.018), radius: 0.008 }
+        .SmoothUnion { k: 0.012 }
+        .Capsule { a: v(-0.028, -0.046, 0.010), b: v(-0.044, -0.090, 0.024), radius: 0.009 }
+        .SmoothUnion { k: 0.012 }
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.065, -0.168, -0.035), max: v(0.050, 0.045, 0.045)
+        nx: 20u32, ny: 28u32, nz: 14u32
+    })?
+}
+
+/// Sculpted urban sneaker (sole strictly flat at Y=0.0, toes point +Z).
+priv fn build_sneaker_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        .Box { center: v(0.0, 0.024, 0.042), half: v(0.046, 0.020, 0.116), radius: 0.012 }
+        .Sphere { center: v(0.0, 0.036, 0.122), radius: 0.046 }
+        .SmoothUnion { k: 0.022 }
+        .Capsule { a: v(0.0, 0.050, -0.012), b: v(0.0, 0.090, -0.018), radius: 0.044 }
+        .SmoothUnion { k: 0.022 }
+        .Plane { point: v(0.0, 0.0, 0.0), normal: v(0.0, -1.0, 0.0) }
+        .Intersect
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.075, -0.01, -0.10), max: v(0.075, 0.135, 0.20)
+        nx: 22u32, ny: 20u32, nz: 34u32
+    })?
+}
+
+/// Soft draped reusable shopping tote bag (slim organic fabric bag + loop handle).
+priv fn build_tote_bag() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        // Slim fabric pouch
+        .Box { center: v(0.0, -0.17, 0.0), half: v(0.016, 0.145, 0.125), radius: 0.014 }
+        // Slightly fuller bottom fold
+        .Capsule { a: v(0.0, -0.29, -0.10), b: v(0.0, -0.29, 0.10), radius: 0.032 }
+        .SmoothUnion { k: 0.025 }
+        // Handle loop reaching up to the hand at Y=0
+        .Torus { center: v(0.0, -0.02, 0.0), axis: v(1.0, 0.0, 0.0), major: 0.062, minor: 0.008 }
+        .Union
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.06, -0.35, -0.17), max: v(0.06, 0.07, 0.17)
+        nx: 16u32, ny: 34u32, nz: 26u32
+    })?
+}
+
+/// Tall classic Fernet / wine bottle lathed profile (height 0.30 m).
+priv fn build_bottle_mesh(h: f32, r_body: f32, r_neck: f32) -> bloodshot.Mesh3D {
+    let path = [
+        p3(0.0, 0.0), p3(r_body * 0.92, 0.0), p3(r_body, h * 0.04), p3(r_body, h * 0.56)
+        p3(r_body * 0.88, h * 0.66), p3(r_neck * 1.15, h * 0.76), p3(r_neck, h * 0.94)
+        p3(r_neck * 1.12, h * 0.96), p3(r_neck * 1.06, h), p3(0.0, h)
+    ]
+    bloodshot.Mesh3D.lathe_profile(path, bloodshot.LatheOptions {
+        segments: 22u32, crease_deg: 40.0, arclen_uv: true
+    })
+}
+
+/// Soda PET bottle with contour waist (height 0.26 m).
+priv fn build_soda_bottle_mesh() -> bloodshot.Mesh3D {
+    let path = [
+        p3(0.0, 0.0), p3(0.036, 0.0), p3(0.042, 0.025), p3(0.040, 0.095)
+        p3(0.036, 0.135), p3(0.043, 0.175), p3(0.034, 0.215), p3(0.016, 0.242)
+        p3(0.017, 0.262), p3(0.0, 0.262)
+    ]
+    bloodshot.Mesh3D.lathe_profile(path, bloodshot.LatheOptions {
+        segments: 20u32, crease_deg: 45.0, arclen_uv: true
+    })
+}
+
+/// Ribbed Chinese red paper lantern (lathed with sinusoidal ribs, height 0.44 m).
+priv fn build_lantern_mesh() -> bloodshot.Mesh3D {
+    let path = Vec.with_capacity<bloodshot.Profile3D>(34)
+    path.push(p3(0.0, -0.22))
+    path.push(p3(0.075, -0.22))
+    path.push(p3(0.082, -0.19))
+    for i in 0..25 {
+        let u = i.to_f32() / 24.0f32
+        let ang = (u - 0.5f32) * std.f32.PI * 0.86f32
+        let rib = 1.0f32 + 0.045f32 * std.f32.sin(u * std.f32.TAU * 7.0f32)
+        let r = 0.21f32 * std.f32.cos(ang) * rib
+        let y = 0.20f32 * std.f32.sin(ang)
+        path.push(p3(r, y))
+    }
+    path.push(p3(0.082, 0.19))
+    path.push(p3(0.075, 0.22))
+    path.push(p3(0.0, 0.22))
+    bloodshot.Mesh3D.lathe(path.view_of(), 32)
+}
+
+/// Golden Maneki-neko (lucky waving Chinese cat body, height 0.22 m).
+priv fn build_maneki_body() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        .Sphere { center: v(0.0, 0.075, 0.0), radius: 0.068 }
+        .Sphere { center: v(0.0, 0.162, 0.006), radius: 0.056 }
+        .SmoothUnion { k: 0.024 }
+        .Capsule { a: v(-0.036, 0.200, 0.004), b: v(-0.048, 0.238, 0.006), radius: 0.015 }
+        .SmoothUnion { k: 0.012 }
+        .Capsule { a: v(0.036, 0.200, 0.004), b: v(0.048, 0.238, 0.006), radius: 0.015 }
+        .SmoothUnion { k: 0.012 }
+        .Plane { point: v(0.0, 0.008, 0.0), normal: v(0.0, -1.0, 0.0) }
+        .Intersect
+    ]
+    bloodshot.sdf_mesh(ops.view_of(), bloodshot.SdfGrid3D {
+        min: v(-0.09, 0.0, -0.09), max: v(0.09, 0.26, 0.09)
+        nx: 22u32, ny: 28u32, nz: 22u32
+    })?
+}
+
+priv fn build_yerba_pack() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.slab_arclen(v(0.115, 0.215, 0.082), 0.012)
+}
+
+// ── Film Controls (--set live parameters) ────────────────────────────────────
+
+@derive(Copy)
+priv struct Settings {
+    exposure: f32
+    mist: f32
+    wetness: f32
+    neon_power: f32
+}
+
+priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let exposure = params.float(bloodshot.FloatParam {
+        name: "exposure", domain: .Look, initial: 1.18, min: 0.3, max: 3.0
+        help: "Linear camera plate exposure"
+    })?
+    let mist = params.float(bloodshot.FloatParam {
+        name: "mist", domain: .Look, initial: 0.015, min: 0.0, max: 0.08
+        help: "Exterior nocturnal mist scattering sigma_s"
+    })?
+    let wetness = params.float(bloodshot.FloatParam {
+        name: "wetness", domain: .Look, initial: 0.90, min: 0.0, max: 1.0
+        help: "Standing rain puddle intensity on the porteño sidewalk"
+    })?
+    let neon_power = params.float(bloodshot.FloatParam {
+        name: "neon_power", domain: .Look, initial: 1.30, min: 0.2, max: 4.0
+        help: "Marquee and ABIERTO neon intensity multiplier"
+    })?
+    Settings {
+        exposure: exposure.to_f32()
+        mist: mist.to_f32()
+        wetness: wetness.to_f32()
+        neon_power: neon_power.to_f32()
+    }
+}
+
+// ── Scene Asset Bank (Built Once) ────────────────────────────────────────────
+
+@derive(Copy)
+priv struct ChinoRig {
+    settings: Settings
+    panel: bloodshot.MeshId
+    unit_box: bloodshot.MeshId
+    round_box: bloodshot.MeshId
+    cyl_mesh: bloodshot.MeshId
+    head: bloodshot.MeshId
+    hair: bloodshot.MeshId
+    torso: bloodshot.MeshId
+    hoodie_drape: bloodshot.MeshId
+    upper_arm: bloodshot.MeshId
+    forearm: bloodshot.MeshId
+    hand: bloodshot.MeshId
+    thigh: bloodshot.MeshId
+    shin: bloodshot.MeshId
+    sneaker: bloodshot.MeshId
+    yerba_pack: bloodshot.MeshId
+    fernet_bottle: bloodshot.MeshId
+    soda_bottle: bloodshot.MeshId
+    can_mesh: bloodshot.MeshId
+    jar_mesh: bloodshot.MeshId
+    lantern: bloodshot.MeshId
+    maneki_body: bloodshot.MeshId
+    maneki_paw: bloodshot.MeshId
+    tote_bag: bloodshot.MeshId
+    sky_hdr: bloodshot.Map3D
+    marquee_alb: bloodshot.Map3D
+    marquee_em: bloodshot.Map3D
+    abierto_em: bloodshot.Map3D
+    back_banner: bloodshot.Map3D
+    aisle_sign: bloodshot.Map3D
+    poster_yerba: bloodshot.Map3D
+    poster_fernet: bloodshot.Map3D
+    chalkboard_alb: bloodshot.Map3D
+    pos_em: bloodshot.Map3D
+    sidewalk_alb: bloodshot.Map3D
+    sidewalk_norm: bloodshot.Map3D
+    sidewalk_rgh: bloodshot.Map3D
+    sidewalk_wet: bloodshot.Map3D
+    floor_alb: bloodshot.Map3D
+    floor_norm: bloodshot.Map3D
+    floor_rgh: bloodshot.Map3D
+    yerba_green: bloodshot.Map3D
+    yerba_red: bloodshot.Map3D
+    yerba_gold: bloodshot.Map3D
+    lbl_fernet: bloodshot.Map3D
+    lbl_cola: bloodshot.Map3D
+    lbl_beer: bloodshot.Map3D
+}
+
+// ── Character Kinematics & Choreography ──────────────────────────────────────
+
+/// Martín walks from rain-slicked sidewalk (+2.70 m) through the doorway (0.0 m) to the glowing fridge (-2.55 m).
+priv fn martin_z(t: f32) -> f32 {
+    let u = ui.clamp01(t / 5.3f32)
+    let ease = u - 0.12f32 * std.f32.sin(u * std.f32.PI) * (1.0f32 - u)
+    let stop_blend = smoothstep(4.3f32, 5.7f32, t)
+    let raw_z = lerpf(2.70f32, -2.75f32, ease)
+    lerpf(raw_z, -2.45f32, stop_blend * 0.55f32)
+}
+
+/// Starts slightly left of door center (rule of thirds!) so storefront & aisles stay wide open, then drifts toward fridge.
+priv fn martin_x(t: f32) -> f32 {
+    let enter = smoothstep(0.6f32, 2.7f32, t)
+    let browse = smoothstep(3.2f32, 5.5f32, t)
+    lerpf(-0.18f32, 0.44f32, enter) + 0.58f32 * browse
+}
+
+priv fn martin_speed(t: f32) -> f32 {
+    let dt = 0.04f32
+    let dz = martin_z(t + dt) - martin_z(t)
+    let dx = martin_x(t + dt) - martin_x(t)
+    std.f32.sqrt(dx * dx + dz * dz) / dt
+}
+
+/// Entrance glass door swing angle in radians (pivoted at x=+0.94, swings inward toward -Z).
+priv fn door_angle_rad(t: f32) -> f32 {
+    let open = smoothstep(1.65f32, 2.85f32, t)
+    let settle = smoothstep(4.2f32, 5.95f32, t)
+    deg(12.0f32 + 66.0f32 * open - 28.0f32 * settle)
+}
+
+priv fn xf_box(pos: bloodshot.V3, sc: bloodshot.V3) -> bloodshot.Transform3D {
+    bloodshot.Transform3D.at(pos).scaled(sc.x, sc.y, sc.z)
+}
+
+/// Emit sculpted Martín with tailored olive-slate jacket, resting grey hoodie, indigo jeans, sneakers & ecobag.
+priv fn draw_martin(r: ChinoRig, mut s: bloodshot.Scene3D, t: f32) {
+    let mx = martin_x(t)
+    let mz = martin_z(t)
+    let floor_y = 0.04f32 * smoothstep(0.22f32, -0.18f32, mz)
+    let spd = ui.clamp01(martin_speed(t) / 0.95f32)
+    let phase = t * std.f32.TAU * 0.84f32 + 0.4f32
+    let stride = std.f32.sin(phase) * spd
+    let bob = std.f32.abs(std.f32.cos(phase)) * 0.030f32 * spd
+    let sway_x = std.f32.sin(phase) * 0.016f32 * spd
+
+    // Faces -Z into the chino, turning toward the glowing icy-blue fridge as he pauses.
+    let turn_fridge = smoothstep(3.8f32, 5.6f32, t)
+    let approach_yaw = 0.24f32 * (1.0f32 - smoothstep(0.0f32, 2.2f32, t))
+    let body_yaw = std.f32.PI + approach_yaw - 0.72f32 * turn_fridge
+    let hip_y = floor_y + 0.91f32 + bob
+
+    let mat_jacket = bloodshot.Material3D {
+        albedo: srgb(40u8, 52u8, 50u8), roughness: 0.78, grain: .WeaveTwill
+        texture_scale: 85.0, texture_strength: 0.38, fuzz_weight: 0.18, fuzz_roughness: 0.65
+        fuzz_color: srgb(76u8, 90u8, 86u8)
+    }
+    let mat_hoodie = bloodshot.Material3D {
+        albedo: srgb(122u8, 118u8, 112u8), roughness: 0.88, grain: .Knit
+        texture_scale: 95.0, texture_strength: 0.35
+    }
+    let mat_jeans = bloodshot.Material3D {
+        albedo: srgb(28u8, 42u8, 66u8), roughness: 0.82, grain: .WeaveTwill
+        texture_scale: 95.0, texture_strength: 0.44
+    }
+    let mat_skin = bloodshot.Material3D {
+        albedo: srgb(206u8, 154u8, 124u8), roughness: 0.50
+        subsurface: 0.008, subsurface_radius: v(0.014, 0.005, 0.003)
+    }
+    // Naturalistic matte wavy dark brown hair (zero plastic helmet shine!)
+    let mat_hair = bloodshot.Material3D {
+        albedo: srgb(22u8, 16u8, 13u8), roughness: 0.80, fuzz_weight: 0.24, fuzz_roughness: 0.62
+        fuzz_color: srgb(48u8, 36u8, 28u8), grain: .Knit, texture_scale: 120.0, texture_strength: 0.32
+    }
+    let mat_shoe = bloodshot.Material3D { albedo: srgb(34u8, 34u8, 38u8), roughness: 0.66 }
+    let mat_sole = bloodshot.Material3D { albedo: srgb(214u8, 210u8, 200u8), roughness: 0.54 }
+    let mat_bag = bloodshot.Material3D {
+        albedo: srgb(192u8, 174u8, 144u8), roughness: 0.88, grain: .WeavePlain
+        texture_scale: 65.0, texture_strength: 0.38
+    }
+
+    let root = bloodshot.Transform3D.at(v(mx + sway_x, hip_y, mz)).yaw(body_yaw)
+    let torso_twist = -stride * 0.08f32
+    let torso_lean = 0.05f32 * spd + 0.04f32 * smoothstep(1.7f32, 2.5f32, t) * (1.0f32 - smoothstep(2.7f32, 3.4f32, t))
+    let torso_xf = root.compose(bloodshot.Transform3D {}.yaw(torso_twist).pitch(torso_lean))
+
+    // Pelvis bridge, smooth tailored jacket torso, and flat resting hoodie hood
+    s.instance(r.round_box, root.compose(xf_box(v(0.0, -0.02, 0.0), v(0.28, 0.15, 0.17))), mat_jeans)
+    s.instance(r.torso, torso_xf, mat_jacket)
+    s.instance(r.hoodie_drape, torso_xf, mat_hoodie)
+
+    // Head & Hair seated naturally into collar
+    let head_yaw = 0.10f32 * smoothstep(0.5f32, 1.8f32, t)
+                 - 0.38f32 * smoothstep(3.5f32, 5.2f32, t)
+                 + 0.16f32 * smoothstep(2.4f32, 3.5f32, t) * (1.0f32 - smoothstep(3.8f32, 4.7f32, t))
+    let head_pitch = -0.05f32 * smoothstep(0.0f32, 1.4f32, t) + 0.03f32 * smoothstep(3.8f32, 5.4f32, t)
+    let head_xf = torso_xf.compose(bloodshot.Transform3D.at(v(0.0, 0.562f32, 0.004f32)).yaw(head_yaw).pitch(head_pitch))
+    s.instance(r.head, head_xf, mat_skin)
+    s.instance(r.hair, head_xf, mat_hair)
+
+    // Left & Right Legs (articulated hip + knee + sneaker)
+    for side in 0..2 {
+        let sgn: f32 = if side == 0 { -1.0f32 } else { 1.0f32 }
+        let ph = phase + (if side == 0 { 0.0f32 } else { std.f32.PI })
+        let swing = std.f32.sin(ph) * spd
+        let lift = std.num.max<f32>(0.0f32, std.f32.cos(ph)) * spd
+        let hip_pitch = -0.34f32 * swing
+        let knee_pitch = 0.06f32 + 0.54f32 * lift
+        let hip_xf = root.compose(bloodshot.Transform3D.at(v(sgn * 0.092f32, -0.04f32, 0.0f32)).pitch(hip_pitch))
+        s.instance(r.thigh, hip_xf, mat_jeans)
+        let knee_xf = hip_xf.compose(bloodshot.Transform3D.at(v(0.0, -0.43f32, 0.0)).pitch(knee_pitch))
+        s.instance(r.shin, knee_xf, mat_jeans)
+        let foot_pitch = -(hip_pitch + knee_pitch) * 0.72f32
+        let ankle_xf = knee_xf.compose(bloodshot.Transform3D.at(v(0.0, -0.42f32, 0.0)).pitch(foot_pitch))
+        s.instance(r.sneaker, ankle_xf.compose(bloodshot.Transform3D.at(v(0.0, -0.075f32, 0.0))), mat_shoe)
+        s.instance(r.round_box, ankle_xf.compose(xf_box(v(0.0, -0.064f32, 0.044f32), v(0.096, 0.022, 0.238))), mat_sole)
+    }
+
+    // Left Arm (+ slim draped reusable shopping ecobag)
+    let l_sh_pitch = 0.24f32 * stride + 0.05f32
+    let l_el_pitch = -0.18f32 - 0.14f32 * std.num.max<f32>(0.0f32, -stride)
+    let l_sh = torso_xf.compose(bloodshot.Transform3D.at(v(-0.200f32, 0.475f32, -0.008f32)).rotated_about(v(0.0, 0.0, 1.0), -0.09f32).pitch(l_sh_pitch))
+    s.instance(r.upper_arm, l_sh, mat_jacket)
+    let l_el = l_sh.compose(bloodshot.Transform3D.at(v(0.0, -0.29f32, 0.0)).pitch(l_el_pitch))
+    s.instance(r.forearm, l_el, mat_jacket)
+    let l_hand = l_el.compose(bloodshot.Transform3D.at(v(0.0, -0.27f32, 0.0)))
+    s.instance(r.hand, l_hand, mat_skin)
+    let bag_swing = -0.14f32 * stride
+    let bag_xf = l_hand.compose(bloodshot.Transform3D.at(v(-0.025f32, -0.11f32, 0.01f32)).pitch(bag_swing))
+    s.instance(r.tote_bag, bag_xf, mat_bag)
+
+    // Right Arm: reaches out clearly to push glass entrance door bar (1.6..3.2s), then lifts near fridge (4.5..6.0s)
+    let push_door = smoothstep(1.55f32, 2.20f32, t) * (1.0f32 - smoothstep(2.85f32, 3.55f32, t))
+    let reach_fridge = smoothstep(4.50f32, 5.75f32, t)
+    let r_sh_pitch = -0.24f32 * stride - 0.92f32 * push_door - 0.78f32 * reach_fridge
+    let r_el_pitch = -0.18f32 - 0.36f32 * push_door - 0.48f32 * reach_fridge
+    let r_sh = torso_xf.compose(bloodshot.Transform3D.at(v(0.200f32, 0.475f32, -0.008f32)).rotated_about(v(0.0, 0.0, 1.0), 0.09f32).pitch(r_sh_pitch))
+    s.instance(r.upper_arm, r_sh, mat_jacket)
+    let r_el = r_sh.compose(bloodshot.Transform3D.at(v(0.0, -0.29f32, 0.0)).pitch(r_el_pitch))
+    s.instance(r.forearm, r_el, mat_jacket)
+    let r_hand = r_el.compose(bloodshot.Transform3D.at(v(0.0, -0.27f32, 0.0)).scaled(-1.0, 1.0, 1.0))
+    s.instance(r.hand, r_hand, mat_skin)
+}
+
+/// Emit the shopkeeper (el cajero) behind the checkout counter under the warm crimson Chinese lantern.
+priv fn draw_cashier(r: ChinoRig, mut s: bloodshot.Scene3D, t: f32) {
+    let mat_shirt = bloodshot.Material3D {
+        albedo: srgb(76u8, 22u8, 26u8), roughness: 0.82, grain: .WeavePlain
+        texture_scale: 85.0, texture_strength: 0.28
+    }
+    let mat_skin = bloodshot.Material3D {
+        albedo: srgb(208u8, 166u8, 134u8), roughness: 0.50
+        subsurface: 0.008, subsurface_radius: v(0.013, 0.005, 0.003)
+    }
+    let mat_hair = bloodshot.Material3D { albedo: srgb(16u8, 14u8, 16u8), roughness: 0.78 }
+    let mat_eye = bloodshot.Material3D { albedo: srgb(18u8, 15u8, 14u8), roughness: 0.25 }
+    let look = smoothstep(2.35f32, 3.60f32, t)
+    let base = bloodshot.Transform3D.at(v(-2.15f32, 0.84f32, -2.95f32)).yaw(deg(55.0f32 - 20.0f32 * look))
+    s.instance(r.torso, base.scaled(0.94, 0.94, 0.94), mat_shirt)
+    let head_xf = base.compose(bloodshot.Transform3D.at(v(0.0, 0.535f32, 0.01f32)).yaw(deg(-20.0f32 + 28.0f32 * look)).pitch(deg(6.0f32 - 8.0f32 * look)))
+    s.instance(r.head, head_xf.scaled(0.95, 0.95, 0.95), mat_skin)
+    s.instance(r.hair, head_xf.scaled(0.95, 0.95, 0.95), mat_hair)
+    // Subtle eyes & brows for natural presence in soft depth-of-field
+    s.instance(r.round_box, head_xf.compose(xf_box(v(-0.028, 0.160, 0.072), v(0.020, 0.009, 0.012))), mat_eye)
+    s.instance(r.round_box, head_xf.compose(xf_box(v(0.028, 0.160, 0.072), v(0.020, 0.009, 0.012))), mat_eye)
+    let la = base.compose(bloodshot.Transform3D.at(v(-0.19f32, 0.45f32, 0.0f32)).pitch(-0.45f32))
+    let ra = base.compose(bloodshot.Transform3D.at(v(0.19f32, 0.45f32, 0.0f32)).pitch(-0.52f32))
+    s.instance(r.upper_arm, la, mat_shirt)
+    s.instance(r.upper_arm, ra, mat_shirt)
+}
+
+// ── Environment & Set Dressing (Buenos Aires Chino Supermarket) ──────────────
+
+priv fn draw_shelf_unit(
+    r: ChinoRig, mut s: bloodshot.Scene3D, cx: f32, cz: f32, length_z: f32, yaw_rad: f32, seed: u32,
+) {
+    let mat_steel = bloodshot.Material3D { albedo: srgb(212u8, 214u8, 216u8), roughness: 0.48, metallic: 0.10 }
+    let mat_rail_yel = bloodshot.Material3D { albedo: srgb(242u8, 196u8, 24u8), roughness: 0.46 }
+    let mat_rail_red = bloodshot.Material3D { albedo: srgb(206u8, 26u8, 26u8), roughness: 0.48 }
+    let mat_yg = bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), albedo_map: r.yerba_green, roughness: 0.72 }
+    let mat_yr = bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), albedo_map: r.yerba_red, roughness: 0.72 }
+    let mat_yy = bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), albedo_map: r.yerba_gold, roughness: 0.72 }
+    let mat_fernet = bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.lbl_fernet, roughness: 0.22, clearcoat: 0.65, coat_roughness: 0.14
+    }
+    let mat_box_blue = bloodshot.Material3D { albedo: srgb(32u8, 92u8, 188u8), roughness: 0.62 }
+    let mat_box_org = bloodshot.Material3D { albedo: srgb(228u8, 108u8, 26u8), roughness: 0.64 }
+    let mat_ddl = bloodshot.Material3D { albedo: srgb(138u8, 76u8, 34u8), roughness: 0.42, clearcoat: 0.35 }
+    let mat_lid = bloodshot.Material3D { albedo: srgb(236u8, 234u8, 228u8), roughness: 0.38 }
+
+    let xf = bloodshot.Transform3D.at(v(cx, 0.04f32, cz)).yaw(yaw_rad)
+    s.instance(r.unit_box, xf.compose(xf_box(v(0.0, 0.96, 0.0), v(0.05, 1.92, length_z))), mat_steel)
+    let shelf_ys: [f32; 5] = [0.12, 0.52, 0.92, 1.32, 1.72]
+    for si in 0..5 {
+        let sy = shelf_ys[si]
+        s.instance(r.unit_box, xf.compose(xf_box(v(0.0, sy, 0.0), v(0.76, 0.028, length_z))), mat_steel)
+        let rail_mat = if si == 2 { mat_rail_red } else { mat_rail_yel }
+        s.instance(r.unit_box, xf.compose(xf_box(v(0.385, sy, 0.0), v(0.012, 0.036, length_z))), rail_mat)
+        s.instance(r.unit_box, xf.compose(xf_box(v(-0.385, sy, 0.0), v(0.012, 0.036, length_z))), rail_mat)
+
+        let slots = (length_z / 0.16f32).to_u64()
+        for k in 0u64..slots {
+            let z_off = -length_z * 0.5f32 + 0.09f32 + k.to_f32() * 0.155f32
+            for side in 0..2 {
+                let sgn: f32 = if side == 0 { 1.0f32 } else { -1.0f32 }
+                let h_id = seed * 313u32 + si.to_u32() * 71u32 + k.to_u32() * 17u32 + side.to_u32() * 5u32
+                let jitter_yaw = (hash01(h_id) - 0.5f32) * 0.16f32
+                let jitter_x = (hash01(h_id + 1u32) - 0.5f32) * 0.024f32
+                if hash01(h_id + 2u32) < 0.07f32 { continue }
+                let px = sgn * 0.22f32 + jitter_x
+                let item_xf = xf.compose(bloodshot.Transform3D.at(v(px, sy + 0.014f32, z_off)).yaw(jitter_yaw + (if side == 0 { deg(90.0) } else { deg(-90.0) })))
+                if si == 3 {
+                    let ym = if (k + seed.to_u64()) % 3 == 0 { mat_yg } else if (k + seed.to_u64()) % 3 == 1 { mat_yr } else { mat_yy }
+                    s.instance(r.yerba_pack, item_xf.compose(bloodshot.Transform3D.at(v(0.0, 0.108f32, 0.0))), ym)
+                } else if si == 4 {
+                    s.instance(r.fernet_bottle, item_xf, mat_fernet)
+                } else if si == 2 {
+                    if k % 2 == 0 {
+                        s.instance(r.jar_mesh, item_xf, mat_ddl)
+                        s.instance(r.cyl_mesh, item_xf.compose(xf_box(v(0.0, 0.125f32, 0.0), v(0.088, 0.020, 0.088))), mat_lid)
+                    } else {
+                        let bm = if (k / 2) % 2 == 0 { mat_box_blue } else { mat_box_org }
+                        s.instance(r.round_box, item_xf.compose(xf_box(v(0.0, 0.105f32, 0.0), v(0.11, 0.21, 0.065))), bm)
+                    }
+                } else if si == 1 {
+                    let bm = if k % 3 == 0 { mat_yg } else if k % 3 == 1 { mat_box_org } else { mat_box_blue }
+                    s.instance(r.round_box, item_xf.compose(xf_box(v(0.0, 0.12f32, 0.0), v(0.125, 0.24, 0.085))), bm)
+                } else {
+                    s.instance(r.soda_bottle, item_xf.scaled(1.18, 1.18, 1.18), mat_fernet)
+                }
+            }
+        }
+    }
+}
+
+/// Emit the illuminated glass-door beverage fridges (heladeras exhibidoras) along the right wall.
+priv fn draw_beverage_fridges(r: ChinoRig, mut s: bloodshot.Scene3D) {
+    let mat_frame = bloodshot.Material3D { albedo: srgb(26u8, 28u8, 34u8), roughness: 0.38, metallic: 0.65 }
+    let mat_inner = bloodshot.Material3D { albedo: srgb(220u8, 232u8, 244u8), roughness: 0.45 }
+    let mat_wire = bloodshot.Material3D { albedo: srgb(184u8, 190u8, 196u8), roughness: 0.34, metallic: 0.80 }
+    let mat_cola = bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.lbl_cola, roughness: 0.20, clearcoat: 0.70, coat_roughness: 0.12
+    }
+    let mat_beer = bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.lbl_beer, roughness: 0.30, metallic: 0.58
+    }
+    let mat_water = bloodshot.Material3D {
+        albedo: srgb(185u8, 224u8, 245u8), roughness: 0.18, clearcoat: 0.75, coat_roughness: 0.10
+    }
+    let mat_green_soda = bloodshot.Material3D {
+        albedo: srgb(44u8, 198u8, 72u8), roughness: 0.20, clearcoat: 0.70, coat_roughness: 0.12
+    }
+
+    for fi in 0..2 {
+        let fz = -2.15f32 - fi.to_f32() * 1.92f32
+        let fx = 2.75f32
+        s.instance(r.unit_box, xf_box(v(fx + 0.36f32, 1.12f32, fz), v(0.08, 2.16, 1.82)), mat_inner)
+        s.instance(r.unit_box, xf_box(v(fx, 2.18f32, fz), v(0.78, 0.18, 1.86)), mat_frame)
+        s.instance(r.unit_box, xf_box(v(fx, 0.14f32, fz), v(0.78, 0.20, 1.86)), mat_frame)
+        s.instance(r.unit_box, xf_box(v(fx, 1.12f32, fz + 0.90f32), v(0.78, 2.16, 0.06)), mat_frame)
+        s.instance(r.unit_box, xf_box(v(fx, 1.12f32, fz - 0.90f32), v(0.78, 2.16, 0.06)), mat_frame)
+        // Single clean icy-blue glowing back panel light inside each cooler (zero firefly overlap!)
+        s.softbox(r.panel, v(fx + 0.28f32, 1.22f32, fz), v(0.0, 0.0, 1.56f32), v(0.0, 1.66f32, 0.0), v(4.2, 6.8, 9.8))
+
+        let ys: [f32; 5] = [0.34, 0.68, 1.04, 1.40, 1.76]
+        for si in 0..5 {
+            let sy = ys[si]
+            s.instance(r.unit_box, xf_box(v(fx + 0.04f32, sy, fz), v(0.62, 0.018, 1.74)), mat_wire)
+            for k in 0..10 {
+                let bz = fz - 0.72f32 + k.to_f32() * 0.16f32
+                let bxf = bloodshot.Transform3D.at(v(fx - 0.12f32, sy + 0.01f32, bz)).yaw(deg(-90.0))
+                let bxf2 = bloodshot.Transform3D.at(v(fx + 0.08f32, sy + 0.01f32, bz + 0.03f32)).yaw(deg(-90.0))
+                if si == 3 || si == 2 {
+                    s.instance(r.soda_bottle, bxf, mat_cola)
+                    s.instance(r.soda_bottle, bxf2, mat_cola)
+                } else if si == 4 {
+                    s.instance(r.can_mesh, bxf, mat_beer)
+                    s.instance(r.can_mesh, bxf2, mat_beer)
+                } else if si == 1 {
+                    s.instance(r.soda_bottle, bxf, mat_green_soda)
+                    s.instance(r.soda_bottle, bxf2, mat_green_soda)
+                } else {
+                    s.instance(r.soda_bottle, bxf, mat_water)
+                }
+            }
+        }
+        s.instance(r.unit_box, xf_box(v(fx - 0.37f32, 1.16f32, fz), v(0.04, 1.88, 0.06)), mat_frame)
+        s.instance(r.cyl_mesh, xf_box(v(fx - 0.42f32, 1.18f32, fz + 0.08f32), v(0.022, 0.48, 0.022)), mat_wire)
+        s.instance(r.cyl_mesh, xf_box(v(fx - 0.42f32, 1.18f32, fz - 0.08f32), v(0.022, 0.48, 0.022)), mat_wire)
+        s.pane(r.panel, bloodshot.Pane3D {
+            center: v(fx - 0.37f32, 1.16f32, fz + 0.44f32)
+            u: v(0.0, 0.0, 0.80f32), v: v(0.0, 1.82f32, 0.0)
+            thickness: 0.008, ior: 1.51, slope_rms_deg: 0.04
+        })
+        s.pane(r.panel, bloodshot.Pane3D {
+            center: v(fx - 0.37f32, 1.16f32, fz - 0.44f32)
+            u: v(0.0, 0.0, 0.80f32), v: v(0.0, 1.82f32, 0.0)
+            thickness: 0.008, ior: 1.51, slope_rms_deg: 0.04
+        })
+    }
+}
+
+/// Emit complete Buenos Aires supermercado chino world with clean ReSTIR multi-light sampling.
+priv fn expose_world(r: ChinoRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, close: bloodshot.Camera3D, t: f32) {
+    // ReSTIR spatial resampling (candidates=8, neighbours=4) + firefly clamping + 4 spatial denoise passes
+    // eliminates multi-light speckle completely while keeping crisp architectural detail!
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 48u32, bounces: 5u32, denoise_passes: 4u32, coverage_filter: 0.65
+        adaptive_error: 0.022, min_spp: 16u32, split_glass: true
+        candidates: 8u32, neighbours: 4u32
+        exposure: r.settings.exposure, firefly_limit: 5.0
+        hdri: bloodshot.Environment3D { image: r.sky_hdr, strength: 0.75, probability: 0.20 }
+        // Localized exterior night mist only on the wet street/sidewalk (keeps interior crystal-clean!)
+        air: bloodshot.Air3D {
+            bounds: .Some(bloodshot.AirBox3D { center: v(0.0, 2.0, 3.6), half_size: v(5.8, 2.6, 3.3), feather: 0.45 })
+            sigma_s: r.settings.mist, sigma_a: r.settings.mist * 0.12f32, g: 0.64
+            distance: 12.0, steps: 20u32, variation: 0.25, frequency: 0.45, time_s: t * 0.14f32
+        }
+    })
+    s.contact_shadows(r.panel, 0.26, 0.42)
+
+    // ── Ground & Architecture Materials ────────────────────────────────────
+    let mat_sidewalk = bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.sidewalk_alb, normal_map: r.sidewalk_norm
+        roughness: 1.0, roughness_map: r.sidewalk_rgh, uv_scale: 1.0
+        wetness: r.settings.wetness, wetness_map: r.sidewalk_wet, normal_strength: 0.85
+    }
+    let mat_asphalt = bloodshot.Material3D {
+        albedo: srgb(20u8, 22u8, 26u8), roughness: 0.36, wetness: r.settings.wetness * 0.90f32
+        grain: .Standard, texture_scale: 18.0, texture_strength: 0.35
+    }
+    let mat_curb = bloodshot.Material3D {
+        albedo: srgb(104u8, 102u8, 96u8), roughness: 0.78, wetness: r.settings.wetness * 0.4f32
+    }
+    let mat_floor = bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.floor_alb, normal_map: r.floor_norm
+        roughness: 1.0, roughness_map: r.floor_rgh, clearcoat: 0.22, coat_roughness: 0.30
+    }
+    let mat_stucco = bloodshot.Material3D {
+        albedo: srgb(164u8, 158u8, 148u8), roughness: 0.88, weathering: 0.28
+        grain: .Paper, texture_scale: 6.0, texture_strength: 0.22
+    }
+    let mat_neighbor = bloodshot.Material3D {
+        albedo: srgb(76u8, 72u8, 68u8), roughness: 0.90, weathering: 0.35
+    }
+    let mat_wall_in = bloodshot.Material3D { albedo: srgb(198u8, 202u8, 196u8), roughness: 0.82 }
+    let mat_wall_tile = bloodshot.Material3D { albedo: srgb(226u8, 230u8, 226u8), roughness: 0.42, clearcoat: 0.25, coat_roughness: 0.26 }
+    let mat_ceiling = bloodshot.Material3D { albedo: srgb(204u8, 208u8, 204u8), roughness: 0.88 }
+    let mat_alum = bloodshot.Material3D { albedo: srgb(54u8, 58u8, 64u8), metallic: 0.82, roughness: 0.34 }
+    let mat_chrome = bloodshot.Material3D { albedo: srgb(212u8, 216u8, 222u8), metallic: 0.92, roughness: 0.22 }
+    let mat_shutter = bloodshot.Material3D { albedo: srgb(98u8, 104u8, 110u8), metallic: 0.72, roughness: 0.46, anisotropy: 0.55 }
+    let mat_counter = bloodshot.Material3D { albedo: srgb(138u8, 96u8, 62u8), roughness: 0.52, clearcoat: 0.18, coat_roughness: 0.34 }
+    let mat_steel_top = bloodshot.Material3D { albedo: srgb(188u8, 192u8, 196u8), metallic: 0.86, roughness: 0.32 }
+    let mat_gold = bloodshot.Material3D { albedo: srgb(242u8, 192u8, 54u8), metallic: 0.90, roughness: 0.24 }
+    let mat_lantern = bloodshot.Material3D {
+        albedo: srgb(210u8, 24u8, 18u8), roughness: 0.58, diffuse_transmission: 0.65
+        emission: v(4.2, 0.46, 0.16), shadow_group: 2u8
+    }
+
+    // ── Exterior Sidewalk, Wet Street & Porteño Neighboring Facades ────────
+    for ix in 0..9 {
+        for iz in 0..3 {
+            let px = (ix.to_f32() - 4.0f32) * 1.6f32
+            let pz = 0.8f32 + iz.to_f32() * 1.6f32
+            let tile_xf = bloodshot.Transform3D.at(v(px, 0.0, pz)).pitch(deg(-90.0)).scaled(1.6, 1.6, 1.0)
+            s.instance(r.panel, tile_xf, mat_sidewalk)
+        }
+    }
+    s.instance(r.unit_box, xf_box(v(0.0, -0.06, 4.10), v(18.0, 0.14, 0.22)), mat_curb)
+    s.instance(r.unit_box, xf_box(v(0.0, -0.15, 7.20), v(20.0, 0.04, 6.2)), mat_asphalt)
+
+    // Neighboring dark Buenos Aires night building walls flanking the chino
+    s.instance(r.unit_box, xf_box(v(-7.2, 2.5, -0.05), v(4.8, 5.2, 0.35)), mat_neighbor)
+    s.instance(r.unit_box, xf_box(v(7.2, 2.5, -0.05), v(4.8, 5.2, 0.35)), mat_neighbor)
+
+    // Sidewalk A-frame chalkboard at x=-2.05, z=+0.76
+    let cb_xf = bloodshot.Transform3D.at(v(-2.05f32, 0.50f32, 0.76f32)).yaw(deg(22.0)).pitch(deg(-10.0))
+    s.instance(r.round_box, cb_xf.compose(xf_box(v(0.0, 0.0, -0.022), v(0.64, 0.90, 0.035))), mat_counter)
+    s.instance(r.panel, cb_xf.scaled(0.56, 0.80, 1.0), bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.chalkboard_alb, roughness: 0.88
+    })
+    s.instance(r.round_box, bloodshot.Transform3D.at(v(-2.05f32, 0.48f32, 0.55f32)).yaw(deg(22.0)).pitch(deg(14.0)).scaled(0.60, 0.88, 0.025), mat_counter)
+
+    // Classic dark green Buenos Aires sidewalk metal trash bin / post
+    let mat_green_post = bloodshot.Material3D { albedo: srgb(22u8, 62u8, 42u8), metallic: 0.62, roughness: 0.44 }
+    s.instance(r.cyl_mesh, xf_box(v(-3.15, 1.35, 3.65), v(0.11, 2.7, 0.11)), mat_green_post)
+    s.instance(r.round_box, xf_box(v(-3.02, 0.72, 3.55), v(0.32, 0.52, 0.26)), mat_green_post)
+
+    // ── Storefront Facade, Marquee & Glass Entrance (z = 0.0) ──────────────
+    s.instance(r.unit_box, xf_box(v(0.0, 0.02, 0.02), v(7.4, 0.04, 0.34)), mat_curb)
+    s.instance(r.unit_box, xf_box(v(0.0, 4.15, -0.08), v(10.0, 3.10, 0.22)), mat_stucco)
+    s.instance(r.unit_box, xf_box(v(-4.25, 1.40, -0.04), v(1.50, 2.80, 0.28)), mat_stucco)
+    s.instance(r.unit_box, xf_box(v(4.25, 1.40, -0.04), v(1.50, 2.80, 0.28)), mat_stucco)
+    s.instance(r.unit_box, xf_box(v(0.0, 2.40, 0.09), v(7.10, 0.28, 0.22)), mat_shutter)
+
+    // Backlit "SUPERMERCADO" Marquee Lightbox (x=-3.25..+3.25, y=2.56..3.38)
+    s.instance(r.unit_box, xf_box(v(0.0, 2.97, 0.10), v(6.62, 0.88, 0.24)), mat_alum)
+    let np = r.settings.neon_power
+    s.instance(r.panel, bloodshot.Transform3D.at(v(0.0, 2.97, 0.225)).scaled(6.50, 0.82, 1.0), bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.marquee_alb, roughness: 0.26, clearcoat: 0.55
+        emission: v(np, np, np), emissive_map: r.marquee_em
+    })
+    // Practical crimson-amber marquee spill onto the wet sidewalk & Martín's shoulders
+    s.haze_light(r.panel, v(0.0, 2.80, 0.38), v(5.4, 0.0, 0.0), v(0.0, -0.55, 0.45), v(9.5 * np, 2.5 * np, 1.1 * np))
+
+    // Storefront aluminum mullions & display windows
+    let mullions_x: [f32; 4] = [-3.48, -0.96, 0.96, 3.48]
+    for mx in mullions_x {
+        s.instance(r.unit_box, xf_box(v(mx, 1.15, 0.0), v(0.07, 2.24, 0.09)), mat_alum)
+    }
+    s.instance(r.unit_box, xf_box(v(0.0, 2.24, 0.0), v(7.04, 0.08, 0.09)), mat_alum)
+    s.instance(r.unit_box, xf_box(v(-2.22, 0.34, 0.0), v(2.48, 0.60, 0.09)), mat_alum)
+    s.instance(r.unit_box, xf_box(v(2.22, 0.34, 0.0), v(2.48, 0.60, 0.09)), mat_alum)
+
+    s.pane(r.panel, bloodshot.Pane3D {
+        center: v(-2.22, 1.42, 0.0), u: v(2.44, 0.0, 0.0), v: v(0.0, 1.56, 0.0)
+        thickness: 0.010, ior: 1.51, slope_rms_deg: 0.04
+    })
+    s.pane(r.panel, bloodshot.Pane3D {
+        center: v(2.22, 1.42, 0.0), u: v(2.44, 0.0, 0.0), v: v(0.0, 1.56, 0.0)
+        thickness: 0.010, ior: 1.51, slope_rms_deg: 0.04
+    })
+
+    // Yellow Argentine Offer Posters taped inside the left display glass
+    s.instance(r.panel, bloodshot.Transform3D.at(v(-1.55, 1.48, -0.025)).scaled(0.54, 0.68, 1.0), bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.poster_yerba, roughness: 0.72, diffuse_transmission: 0.30
+    })
+    s.instance(r.panel, bloodshot.Transform3D.at(v(-2.35, 1.44, -0.025)).scaled(0.54, 0.68, 1.0), bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.poster_fernet, roughness: 0.72, diffuse_transmission: 0.30
+    })
+
+    // Fixed Left Entrance Door Leaf with glowing "ABIERTO" neon sign
+    s.instance(r.unit_box, xf_box(v(-0.47, 0.14, 0.0), v(0.92, 0.20, 0.05)), mat_alum)
+    s.instance(r.unit_box, xf_box(v(-0.02, 1.15, 0.0), v(0.05, 2.20, 0.05)), mat_alum)
+    s.pane(r.panel, bloodshot.Pane3D {
+        center: v(-0.48, 1.22, 0.0), u: v(0.86, 0.0, 0.0), v: v(0.0, 1.94, 0.0)
+        thickness: 0.008, ior: 1.51, slope_rms_deg: 0.04
+    })
+    s.instance(r.panel, bloodshot.Transform3D.at(v(-0.48, 1.66, -0.035)).scaled(0.56, 0.22, 1.0), bloodshot.Material3D {
+        albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(np, np, np), emissive_map: r.abierto_em
+    })
+
+    // Animated Swinging Right Glass Door Leaf (pivoted at x=+0.94, swings smoothly inward!)
+    let d_ang = door_angle_rad(t)
+    let hinge = bloodshot.Transform3D.at(v(0.94, 0.04, 0.0)).yaw(d_ang)
+    s.instance(r.unit_box, hinge.compose(xf_box(v(-0.46, 0.08, 0.0), v(0.92, 0.16, 0.05))), mat_alum)
+    s.instance(r.unit_box, hinge.compose(xf_box(v(-0.46, 2.15, 0.0), v(0.92, 0.08, 0.05))), mat_alum)
+    s.instance(r.unit_box, hinge.compose(xf_box(v(-0.90, 1.12, 0.0), v(0.05, 2.16, 0.05))), mat_alum)
+    s.instance(r.unit_box, hinge.compose(xf_box(v(-0.02, 1.12, 0.0), v(0.05, 2.16, 0.05))), mat_alum)
+    s.instance(r.cyl_mesh, hinge.compose(bloodshot.Transform3D.at(v(-0.46, 1.02, 0.06)).rotated_about(v(0.0, 0.0, 1.0), deg(90.0)).scaled(0.026, 0.80, 0.026)), mat_chrome)
+    let pane_c = hinge.point(v(-0.46, 1.12, 0.0))
+    let pane_u = hinge.vector(v(0.84, 0.0, 0.0))
+    let pane_v = hinge.vector(v(0.0, 1.94, 0.0))
+    s.pane(r.panel, bloodshot.Pane3D {
+        center: pane_c, u: pane_u, v: pane_v, thickness: 0.008, ior: 1.51, slope_rms_deg: 0.04
+    })
+
+    // ── Interior Room (Tiled Terrazzo Floor, Ceramic Wainscoting, Back Banner, 4 Clean Fluorescents) ──
+    for ix in 0..7 {
+        for iz in 0..9 {
+            let px = (ix.to_f32() - 3.0f32) * 1.2f32
+            let pz = -0.6f32 - iz.to_f32() * 1.2f32
+            s.instance(r.panel, bloodshot.Transform3D.at(v(px, 0.04, pz)).pitch(deg(-90.0)).scaled(1.2, 1.2, 1.0), mat_floor)
+        }
+    }
+    s.instance(r.unit_box, xf_box(v(-3.55, 1.66, -5.4), v(0.14, 3.25, 11.2)), mat_wall_in)
+    s.instance(r.unit_box, xf_box(v(3.55, 1.66, -5.4), v(0.14, 3.25, 11.2)), mat_wall_in)
+    s.instance(r.unit_box, xf_box(v(0.0, 1.66, -10.8), v(7.2, 3.25, 0.16)), mat_wall_in)
+    s.instance(r.unit_box, xf_box(v(0.0, 3.26, -5.4), v(7.2, 0.14, 11.2)), mat_ceiling)
+    // Lower white ceramic tile wainscoting + red molding strip along interior walls
+    s.instance(r.unit_box, xf_box(v(3.46, 0.72, -5.4), v(0.04, 1.36, 10.8)), mat_wall_tile)
+    s.instance(r.unit_box, xf_box(v(-3.46, 0.72, -5.4), v(0.04, 1.36, 10.8)), mat_wall_tile)
+    s.instance(r.unit_box, xf_box(v(0.0, 0.72, -10.70), v(7.0, 1.36, 0.04)), mat_wall_tile)
+    let mat_red_trim = bloodshot.Material3D { albedo: srgb(184u8, 24u8, 22u8), roughness: 0.45 }
+    s.instance(r.unit_box, xf_box(v(3.45, 1.42, -5.4), v(0.05, 0.06, 10.8)), mat_red_trim)
+    s.instance(r.unit_box, xf_box(v(-3.45, 1.42, -5.4), v(0.05, 0.06, 10.8)), mat_red_trim)
+
+    // Back-wall supermarket banner ("ALMACEN * BEBIDAS * FIAMBRERIA") so back wall feels richly authentic!
+    s.instance(r.panel, bloodshot.Transform3D.at(v(0.0, 2.58, -10.68)).scaled(5.8, 0.78, 1.0), bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.back_banner, roughness: 0.55
+    })
+    // Hanging aisle sign mid-store ("BEBIDAS * VINOS")
+    s.instance(r.cyl_mesh, xf_box(v(-0.45, 2.95, -5.2), v(0.012, 0.55, 0.012)), mat_alum)
+    s.instance(r.cyl_mesh, xf_box(v(0.45, 2.95, -5.2), v(0.012, 0.55, 0.012)), mat_alum)
+    s.instance(r.unit_box, xf_box(v(0.0, 2.66, -5.2), v(1.18, 0.28, 0.04)), mat_alum)
+    s.instance(r.panel, bloodshot.Transform3D.at(v(0.0, 2.66, -5.176)).scaled(1.14, 0.25, 1.0), bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), albedo_map: r.aisle_sign, roughness: 0.50
+    })
+
+    // Three Clean Wide Industrial 5400K Mint-Fluorescent Ceiling Fixture Pairs
+    let fluor_col = v(10.5, 13.8, 11.8)
+    let tube_zs: [f32; 3] = [-1.85, -4.85, -8.15]
+    let tube_xs: [f32; 2] = [-1.35, 1.35]
+    for tz in tube_zs {
+        for tx in tube_xs {
+            s.instance(r.unit_box, xf_box(v(tx, 3.16, tz), v(0.28, 0.06, 1.48)), mat_alum)
+            s.softbox(r.panel, v(tx, 3.10, tz), v(0.24, 0.0, 0.0), v(0.0, 0.0, 1.40), fluor_col)
+        }
+    }
+
+    // ── Checkout Counter (La Caja), POS, Alfajores Tray, Golden Maneki-Neko & Red Lanterns ──
+    s.instance(r.round_box, xf_box(v(-1.90, 0.48, -2.65), v(1.25, 0.88, 1.95)), mat_counter)
+    s.instance(r.unit_box, xf_box(v(-1.90, 0.935, -2.65), v(1.30, 0.035, 2.00)), mat_steel_top)
+    // Open metal checkout tray filled with colorful Argentine alfajores & caramelos
+    s.instance(r.unit_box, xf_box(v(-1.44, 0.985, -2.26), v(0.24, 0.06, 0.44)), mat_alum)
+    let candy_cols: [bloodshot.V3; 4] = [srgb(220u8, 42u8, 36u8), srgb(240u8, 188u8, 32u8), srgb(44u8, 120u8, 212u8), srgb(68u8, 168u8, 64u8)]
+    for ci in 0..4 {
+        let cz = -2.42f32 + ci.to_f32() * 0.105f32
+        s.instance(r.round_box, xf_box(v(-1.44, 1.035, cz), v(0.18, 0.075, 0.085)), bloodshot.Material3D {
+            albedo: candy_cols[ci], roughness: 0.44, clearcoat: 0.25
+        })
+    }
+    // POS Monitor & Stand
+    s.instance(r.unit_box, xf_box(v(-1.76, 1.02, -2.54), v(0.09, 0.16, 0.09)), mat_alum)
+    let pos_xf = bloodshot.Transform3D.at(v(-1.74, 1.18, -2.54)).yaw(deg(34.0)).pitch(deg(-10.0))
+    s.instance(r.round_box, pos_xf.compose(xf_box(v(0.0, 0.0, -0.025), v(0.36, 0.27, 0.04))), mat_alum)
+    s.instance(r.panel, pos_xf.scaled(0.32, 0.23, 1.0), bloodshot.Material3D {
+        albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(2.2, 2.2, 2.2), emissive_map: r.pos_em
+    })
+    // Golden Maneki-Neko (Lucky Waving Cat!) sitting proudly at counter front-right corner
+    let cat_xf = bloodshot.Transform3D.at(v(-1.38, 0.955, -1.82)).yaw(deg(38.0))
+    s.instance(r.maneki_body, cat_xf, mat_gold)
+    let paw_wave = deg(-24.0f32 + 28.0f32 * std.f32.sin(t * 5.2f32))
+    let paw_xf = cat_xf.compose(bloodshot.Transform3D.at(v(0.058, 0.115, 0.025)).pitch(paw_wave))
+    s.instance(r.maneki_paw, paw_xf, mat_gold)
+
+    // Hanging Red Chinese Lanterns casting warm Wong Kar-wai crimson-amber glow over La Caja!
+    let lan_pos: [bloodshot.V3; 2] = [v(-1.55, 2.34, -2.35), v(-0.32, 2.48, -1.25)]
+    for lp in lan_pos {
+        let sway = 0.025f32 * std.f32.sin(t * 1.4f32 + lp.x)
+        let lxf = bloodshot.Transform3D.at(lp).rotated_about(v(0.0, 0.0, 1.0), sway)
+        s.instance(r.cyl_mesh, xf_box(v(lp.x, (lp.y + 3.22f32) * 0.5f32, lp.z), v(0.010, 3.22f32 - lp.y, 0.010)), mat_gold)
+        s.instance(r.lantern, lxf, mat_lantern)
+        s.instance(r.cyl_mesh, lxf.compose(xf_box(v(0.0, 0.215, 0.0), v(0.14, 0.035, 0.14))), mat_gold)
+        s.instance(r.cyl_mesh, lxf.compose(xf_box(v(0.0, -0.215, 0.0), v(0.14, 0.035, 0.14))), mat_gold)
+        s.instance(r.cyl_mesh, lxf.compose(xf_box(v(0.0, -0.34, 0.0), v(0.024, 0.22, 0.024))), mat_gold)
+        s.point_light(r.panel, bloodshot.PointLight3D {
+            position: lp, intensity: v(4.2, 0.65, 0.18), softening2: 0.18, ignore: 2u8, scatter: 0.0
+        })
+    }
+
+    // ── Stocked Supermarket Aisles (Góndolas) + Back-Wall Shelves + Beverage Fridges ──
+    draw_shelf_unit(r, mut s, -0.62f32, -5.40f32, 3.20f32, 0.0f32, 1u32)
+    draw_shelf_unit(r, mut s, -2.50f32, -6.40f32, 3.00f32, 0.0f32, 2u32)
+    draw_shelf_unit(r, mut s, 1.15f32, -7.85f32, 2.80f32, 0.0f32, 3u32)
+    // Back-wall shelf row spanning across z=-10.2 so zero bare grey wall shows!
+    draw_shelf_unit(r, mut s, 0.0f32, -10.22f32, 5.40f32, deg(90.0), 4u32)
+    draw_beverage_fridges(r, mut s)
+
+    // ── Exterior Warm Amber Sodium Streetlamp (2150K) — Chiaroscuro Key & Wet Puddle Glint ──
+    s.spot(r.panel, bloodshot.Spot3D {
+        center: v(-3.6, 5.4, 4.8), aim: v(0.3, 0.0, 1.6)
+        radiance: bloodshot.kelvin_to_rgb(2150.0).mul(145.0)
+        width: 0.60, height: 0.60, inner_deg: 26.0, outer_deg: 58.0, scatter: 1.0
+    })
+    s.area_light(r.panel, v(4.4, 3.2, 4.8), v(0.2, 1.1, 1.5), v(0.0, 1.0, 0.0), 2.4, 2.0, v(8.0, 13.0, 24.0))
+
+    // ── Characters: Martín & El Cajero ─────────────────────────────────────
+    draw_martin(r, mut s, t)
+    draw_cashier(r, mut s, t)
+}
+
+// ── A24 Cinematography: Masterful Unbroken 30mm Steadicam Tracking Shot ──────
+
+priv fn cinema_camera(t: f32) -> bloodshot.Camera3D {
+    // Keeps a generous, cinematic 2.2-2.9m follow distance throughout!
+    // 0.0s..2.0s (La Vereda): Wide-low on wet sidewalk showing full SUPERMERCADO marquee + shimmering puddles + Martín on left-third.
+    // 2.0s..3.8s (El Umbral): Smooth Steadicam push-in as Martín reaches out & swings open the glass door under the ABIERTO neon.
+    // 3.8s..6.0s (El Chino): Glides through doorway to compose a 3-plane A24 tableau: crimson lantern & cashier left, stocked aisles center, Martín at icy-blue fridge right!
+    let u = ui.clamp01(t / 6.0f32)
+    let p_walk = bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.22, y1: 0.04, x2: 0.34, y2: 1.0 }, u)
+    let in_store = smoothstep(1.8f32, 4.5f32, t)
+    let settle = smoothstep(3.8f32, 6.0f32, t)
+
+    let breath_y = 0.012f32 * std.f32.sin(t * 1.85f32)
+    let breath_x = 0.010f32 * std.f32.cos(t * 1.20f32)
+
+    let eye = v(
+        lerpf(1.38f32, 0.35f32, in_store) - 0.58f32 * settle + breath_x
+        lerpf(1.18f32, 1.46f32, in_store) + breath_y
+        lerpf(5.65f32, -0.35f32, p_walk)
+    )
+
+    let mx = martin_x(t)
+    let mz = martin_z(t)
+    let target = v(
+        lerpf(-0.12f32, 0.02f32, in_store) + 0.08f32 * settle
+        lerpf(1.62f32, 1.38f32, in_store)
+        lerpf(mz - 2.2f32, mz - 2.4f32, in_store)
+    )
+
+    let subj = v(mx, 1.38f32, mz)
+    let fwd = target.sub(eye).unit()
+    let focus = std.num.max<f32>(1.10f32, subj.sub(eye).dot(fwd))
+    // 24mm Super35 gate, 30mm cinema prime, f/2.4 for natural cinema bokeh without blurring foreground/midground excessively
+    bloodshot.Camera3D.photograph(eye, target, focus, 0.024, 0.030, 2.4)
+}
+
+impl bloodshot.Painter for ChinoRig {
+    fn draw(r: ChinoRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("el chino", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let open = cinema_camera(t)
+            let close = cinema_camera(t + stage.shutter_s)
+            expose_world(r, mut stage.scene3d, open, close, t)
+
+            // Kodak Vision3 500T / A24 nocturnal film grade
+            let frame_seed = (sample.t_ns / 40_000_000u64 + 17u64).to_u32()
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                agx_ocio: true
+                print_65mm: 0.22
+                pyramid_bloom: true
+                anamorphic_stretch: 1.45
+                bloom_threshold: 1.80
+                bloom_radius_px: 40.0
+                bloom_intensity: 0.055
+                star_intensity: 0.0
+                halation_threshold: 1.05
+                halation_intensity: 0.24
+                halation_spread: 0.38
+                diffusion: 0.08
+                ca_px: 0.40
+                vignette: 0.28
+                grain: 0.014
+                grain_size_px: 1.25
+                grain_chroma: 0.30
+                grain_seed: frame_seed
+                toe_lift: 0.012
+                toe_warmth: -0.20
+                print_warmth: 0.05
+                subtractive_sat: 0.18
+                log_contrast: 1.08
+                ambient_strength: 0.0
+            })
+        }
+    }
+}
+
+// ── Procedural A24 Soundscape (48 kHz Stereo, BS.1770-4 Mastered) ────────────
+
+priv fn build_soundtrack(wav_path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur = bloodshot.ms(DURATION_MS)
+    let ens = bloodshot.Ensemble.new(dur)
+    // Haunting nocturnal A24 bowed cello & strings in D minor (D2, A2, F3, E3)
+    ens.bow(bloodshot.Swell { start_s: 0.0, crest_s: 2.2, end_s: 5.95, hz: 73.42, level_db: -18.0, pan: -0.15 })
+    ens.bow(bloodshot.Swell { start_s: 0.4, crest_s: 2.8, end_s: 5.95, hz: 110.00, level_db: -21.0, pan: 0.22 })
+    ens.bow(bloodshot.Swell { start_s: 2.35, crest_s: 4.1, end_s: 5.95, hz: 174.61, level_db: -22.5, pan: -0.28 })
+    ens.bow(bloodshot.Swell { start_s: 3.4, crest_s: 4.9, end_s: 5.95, hz: 164.81, level_db: -23.0, pan: 0.32 })
+    let music_tr = ens.hall(2.4, -7.5)
+
+    let foley = audio.sfx.Track.new(dur, 48000u32)
+
+    // Exterior wet-sidewalk footsteps
+    let ext_steps: [f64; 4] = [0.35, 0.94, 1.54, 2.12]
+    for si in 0..4 {
+        let ts = ext_steps[si]
+        let ns = (ts * 1_000_000_000.0).to_u64()
+        let pan: f32 = if si % 2 == 0 { -0.14 } else { 0.14 }
+        foley.tap(ns, 145.0 + (si % 2).to_f64() * 14.0, 0.35, 28.0, 0.25, pan, 0.22)
+        foley.friction(ns, 55.0, 420.0, 1450.0, 0.2, pan, 0.045)
+    }
+
+    // Glass door push & hinge whoosh
+    foley.friction(bloodshot.ms(2220), 420.0, 180.0, 620.0, 0.3, 0.22, 0.055)
+    foley.tap(bloodshot.ms(2180), 210.0, 0.55, 22.0, 0.35, 0.25, 0.16)
+
+    // Iconic Argentine supermercado chino electronic door chime: "DING - DONG" (E5 -> C5)
+    foley.chime(bloodshot.ms(2460), 659.25, 520.0, 0.30, -0.22, 0.32)
+    foley.chime(bloodshot.ms(2780), 523.25, 860.0, 0.26, -0.22, 0.30)
+
+    // Interior terrazzo-tile footsteps
+    let int_steps: [f64; 4] = [2.74, 3.34, 3.96, 4.62]
+    for si in 0..4 {
+        let ts = int_steps[si]
+        let ns = (ts * 1_000_000_000.0).to_u64()
+        let pan: f32 = if si % 2 == 0 { -0.10 } else { 0.12 }
+        foley.strike(ns, audio.sfx.ModalMaterial.Glass, 240.0 + (si % 2).to_f64() * 18.0, 26.0, 0.22, pan, 0.11)
+        foley.tap(ns, 190.0, 0.48, 18.0, 0.30, pan, 0.18)
+    }
+
+    // Soft glass/handle touch on beverage cooler
+    foley.strike(bloodshot.ms(5200), audio.sfx.ModalMaterial.Glass, 520.0, 65.0, 0.25, 0.42, 0.08)
+
+    // Subtle 50 Hz Argentine mains fluorescent + fridge compressor hum swelling after entry
+    let total_frames = foley.samples.len() / 2
+    for i in 0u64..total_frames {
+        let ts = i.to_f64() / 48000.0
+        let in_env = smoothstep(1.9f32, 3.1f32, ts.to_f32()).to_f64()
+        let fade_out = smoothstep(6.0f32, 5.6f32, ts.to_f32()).to_f64()
+        let env = (0.12 + 0.88 * in_env) * fade_out
+        let hum = (std.f64.sin(std.f64.TAU * 50.0 * ts) * 0.55
+                 + std.f64.sin(std.f64.TAU * 100.0 * ts) * 0.30
+                 + std.f64.sin(std.f64.TAU * 150.0 * ts) * 0.15) * 0.018 * env
+        foley.samples[i * 2] = foley.samples[i * 2] + (hum * 0.85).to_f32()
+        foley.samples[i * 2 + 1] = foley.samples[i * 2 + 1] + (hum * 1.15).to_f32()
+    }
+
+    let mix = bloodshot.MixGraph.new(dur, 48000u32)
+    mix.add_music(music_tr.to_buffer(), 0, 0, dur, -3.5)
+    mix.foley = move foley
+    mix.set_reverb_sends(0.0, 0.0, 0.18)
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(wav_path, bounced.buffer)?
+}
+
+// ── Scene Construction & Entrypoint ──────────────────────────────────────────
+
+priv fn build_film(settings: Settings, wav_path: str) -> bloodshot.Scene<ChinoRig>
+    needs { std.sys.Fs } fails { bloodshot.Error }
+{
+    let g = bloodshot.Geometry3D {}
+    let (marquee_alb, marquee_em) = make_marquee_maps(mut g)?
+    let abierto_em = make_abierto_map(mut g)?
+    let back_banner = make_back_banner_map(mut g)?
+    let aisle_sign = make_aisle_sign_map(mut g)?
+    let poster_yerba = make_offer_poster(mut g, "OFERTA", "YERBA 1KG", "$2990")?
+    let poster_fernet = make_offer_poster(mut g, "PROMO", "FERNET", "+ COCA")?
+    let chalkboard_alb = make_chalkboard_map(mut g)?
+    let pos_em = make_pos_screen_map(mut g)?
+    let (sidewalk_alb, sidewalk_norm, sidewalk_rgh, sidewalk_wet) = make_sidewalk_maps(mut g)?
+    let (floor_alb, floor_norm, floor_rgh) = make_terrazzo_maps(mut g)?
+    let sky_hdr = make_night_sky_hdr(mut g)?
+    let yerba_green = make_yerba_map(mut g, 0u32)?
+    let yerba_red = make_yerba_map(mut g, 1u32)?
+    let yerba_gold = make_yerba_map(mut g, 2u32)?
+    let lbl_fernet = make_bottle_label(mut g, 0u32)?
+    let lbl_cola = make_bottle_label(mut g, 1u32)?
+    let lbl_beer = make_bottle_label(mut g, 2u32)?
+
+    let cyl = bloodshot.Mesh3D.lathe_profile([
+        p3(0.0, -0.5), p3(0.5, -0.5), p3(0.5, 0.5), p3(0.0, 0.5)
+    ], bloodshot.LatheOptions { segments: 22u32, crease_deg: 35.0, arclen_uv: true })
+    let can = bloodshot.Mesh3D.lathe_profile([
+        p3(0.0, 0.0), p3(0.030, 0.0), p3(0.033, 0.01), p3(0.033, 0.145), p3(0.029, 0.156), p3(0.0, 0.156)
+    ], bloodshot.LatheOptions { segments: 20u32, crease_deg: 35.0, arclen_uv: true })
+    let jar = bloodshot.Mesh3D.lathe_profile([
+        p3(0.0, 0.0), p3(0.044, 0.0), p3(0.048, 0.015), p3(0.048, 0.112), p3(0.042, 0.120), p3(0.0, 0.120)
+    ], bloodshot.LatheOptions { segments: 20u32, crease_deg: 35.0, arclen_uv: true })
+    let paw = build_limb_mesh(0.018, 0.017, 0.019, -0.095)
+
+    let rig = ChinoRig {
+        settings
+        panel: g.add(bloodshot.Mesh3D.panel())
+        unit_box: g.add(bloodshot.Mesh3D.slab(v(1.0, 1.0, 1.0), 0.0))
+        round_box: g.add(bloodshot.Mesh3D.slab(v(1.0, 1.0, 1.0), 0.06))
+        cyl_mesh: g.add(move cyl)
+        head: g.add(build_head_mesh()?)
+        hair: g.add(build_hair_mesh()?)
+        torso: g.add(build_jacket_torso()?)
+        hoodie_drape: g.add(build_hoodie_drape()?)
+        upper_arm: g.add(build_limb_mesh(0.058, 0.050, 0.044, 0.30))
+        forearm: g.add(build_limb_mesh(0.045, 0.041, 0.035, 0.27))
+        hand: g.add(build_hand_mesh()?)
+        thigh: g.add(build_limb_mesh(0.084, 0.074, 0.060, 0.44))
+        shin: g.add(build_limb_mesh(0.060, 0.054, 0.042, 0.43))
+        sneaker: g.add(build_sneaker_mesh()?)
+        yerba_pack: g.add(build_yerba_pack())
+        fernet_bottle: g.add(build_bottle_mesh(0.30, 0.040, 0.014))
+        soda_bottle: g.add(build_soda_bottle_mesh())
+        can_mesh: g.add(move can)
+        jar_mesh: g.add(move jar)
+        lantern: g.add(build_lantern_mesh())
+        maneki_body: g.add(build_maneki_body()?)
+        maneki_paw: g.add(move paw)
+        tote_bag: g.add(build_tote_bag()?)
+        sky_hdr, marquee_alb, marquee_em, abierto_em, back_banner, aisle_sign, poster_yerba, poster_fernet
+        chalkboard_alb, pos_em, sidewalk_alb, sidewalk_norm, sidewalk_rgh, sidewalk_wet
+        floor_alb, floor_norm, floor_rgh, yerba_green, yerba_red, yerba_gold
+        lbl_fernet, lbl_cola, lbl_beer
+    }
+
+    build_soundtrack(wav_path)?
+
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("LaVereda")
+    seq.seek(bloodshot.ms(2200))
+    let _ = seq.beat("ElUmbral")
+    seq.seek(bloodshot.ms(4000))
+    let _ = seq.beat("ElChino")
+    seq.seek(bloodshot.ms(DURATION_MS))
+
+    bloodshot.Scene<ChinoRig> {
+        title: "El Chino", duration_ns: bloodshot.ms(DURATION_MS)
+        rig: move rig, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(FPS), ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?, audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let settings = controls(mut params)?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(build_film(settings, "target/el_chino.wav")?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("El Chino: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

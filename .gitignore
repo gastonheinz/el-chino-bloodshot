@@ -1,0 +1,5 @@
+bloodshot_work/
+el_chino_out/
+target/
+*.wav
+.DS_Store
